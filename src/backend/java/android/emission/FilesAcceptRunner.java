@@ -800,6 +800,8 @@ public final class FilesAcceptRunner {
             throw new Exception("CWSP_FILES_EMPTY_ASSET:" + batchId
                     + " (large batch needs putBlob/HTTP on LAN)");
         }
+        // INVARIANT: verify before the batch counts as landed / gets unpacked.
+        verifyBatchIntegrity(blobFile, asset, batchId);
         // Prefer on-disk length (authoritative) over offer size hints.
         long landed = blobFile.length();
         if (progress != null) {
@@ -820,6 +822,43 @@ public final class FilesAcceptRunner {
         File dest = new File(landingRoot, sanitizeName(name, "file.bin"));
         copyFile(blobFile, dest);
         return 1;
+    }
+
+    /**
+     * Verify landed batch bytes against the offer envelope before unpack/export.
+     * INVARIANT: a batch that fails is deleted and never unpacked, copied into
+     * landing, or reported as done. The sender's sha256 wins over the size hint:
+     * content proven authentic by hash is accepted even when the hint is stale,
+     * and the size is only the fallback check for senders without a usable hash
+     * (truncation guard). Only full sha256 hex is verifiable.
+     */
+    private static void verifyBatchIntegrity(File blobFile, JSONObject asset, String batchId)
+            throws Exception {
+        String declaredHash = asset.optString("hash", "").trim();
+        long declaredSize = asset.optLong("size", 0L);
+        long gotSize = blobFile.isFile() ? blobFile.length() : 0L;
+        if (declaredHash.matches("(?i)^[0-9a-f]{64}$")) {
+            String gotHash = FilesBatchMaterializer.sha256HexFile(blobFile);
+            if (!gotHash.equalsIgnoreCase(declaredHash)) {
+                deleteQuietly(blobFile);
+                throw new Exception("CWSP_FILES_HASH_MISMATCH:" + batchId);
+            }
+            return;
+        }
+        if (declaredSize > 0L && gotSize != declaredSize) {
+            deleteQuietly(blobFile);
+            throw new Exception("CWSP_FILES_SIZE_MISMATCH:" + batchId
+                    + ":" + gotSize + "/" + declaredSize);
+        }
+    }
+
+    private static void deleteQuietly(File f) {
+        try {
+            if (f != null && f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        } catch (Throwable ignored) { /* best-effort */ }
     }
 
     /**

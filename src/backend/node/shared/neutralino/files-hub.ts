@@ -606,6 +606,40 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
         });
     }
 
+    /** Only full sha256 hex is verifiable; truncated/legacy hashes are not. */
+    const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+    /**
+     * Verify landed batch bytes against the offer envelope before unpack/export.
+     * INVARIANT: a batch that fails is never unpacked, copied into landing, or
+     * reported as done — the caller emits `files:error` and drops the landing dir.
+     * The sender's sha256 wins over the size hint: content proven authentic by
+     * hash is accepted even when the hint is stale, and the size is only the
+     * fallback check for senders without a usable hash (truncation guard).
+     */
+    async function assertBatchIntegrity(
+        asset: { hash?: string; size?: number },
+        landed: { filePath?: string; bytes?: Uint8Array },
+    ): Promise<void> {
+        const declaredHash = String(asset.hash || "").trim();
+        const declaredSize = Number(asset.size) || 0;
+        const gotSize = landed.filePath
+            ? (await stat(landed.filePath)).size
+            : (landed.bytes?.byteLength ?? 0);
+        if (SHA256_HEX_RE.test(declaredHash)) {
+            const gotHash = landed.filePath
+                ? await sha256HexFile(landed.filePath)
+                : sha256Hex(landed.bytes ?? new Uint8Array(0));
+            if (gotHash.toLowerCase() !== declaredHash.toLowerCase()) {
+                throw new Error("CWSP_FILES_HASH_MISMATCH");
+            }
+            return;
+        }
+        if (declaredSize > 0 && gotSize !== declaredSize) {
+            throw new Error(`CWSP_FILES_SIZE_MISMATCH:${gotSize}/${declaredSize}`);
+        }
+    }
+
     /**
      * Stream a blob URL to disk (local files-blob open or HTTP fetch).
      * WHY: acceptIncomingOffer must not Buffer.alloc(GB).
@@ -1528,6 +1562,8 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                             },
                             declaredSize,
                         );
+                        // INVARIANT: verify before the batch counts as landed.
+                        await assertBatchIntegrity(batch.asset, { filePath: dest });
                         let landedSize = declaredSize;
                         try {
                             landedSize = (await stat(dest)).size;
@@ -1557,6 +1593,9 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                 } else {
                     throw new Error("CWSP_FILES_GET_NO_URL");
                 }
+                // INVARIANT: verify before unpack — zip/gzip inflate would happily
+                // produce garbage (or throw late) from a corrupted batch.
+                await assertBatchIntegrity(batch.asset, { bytes: bytes! });
                 if (kind === "zip") {
                     const { unzipSync } = await loadFflatePacker();
                     const unzipped = unzipSync(bytes!);

@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, writeFile, rm, mkdir, stat, access } from "node:fs/promises";
 import { constants } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFilesHub } from "./files-hub.ts";
@@ -1050,6 +1050,125 @@ test("handleIncomingOffer sanitizes malicious transferId so landingDir stays und
         () => access(join(root, "etc", "evil"), constants.F_OK),
         /ENOENT/,
         "escaped ../../etc/evil transferId must not create a dir outside landingRoot",
+    );
+    await rm(root, { recursive: true, force: true });
+});
+
+const integrityOffer = (opts: { transferId: string; hash: string; size: number; data: string }) => ({
+    op: "act" as const,
+    what: "files:offer",
+    purpose: "storage",
+    sender: "L-196",
+    payload: {
+        transferId: opts.transferId,
+        sender: "L-196",
+        destinations: ["L-110"],
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        summary: { fileCount: 1, totalBytes: opts.size },
+        batches: [{
+            batchId: `${opts.transferId}-0`,
+            index: 0,
+            count: 1,
+            kind: "raw" as const,
+            asset: {
+                hash: opts.hash,
+                name: "hello.txt",
+                mimeType: "text/plain",
+                size: opts.size,
+                source: "base64" as const,
+                data: opts.data,
+            },
+            files: [{ name: "hello.txt", size: opts.size }],
+        }],
+    },
+});
+
+test("acceptIncomingOffer lands an embedded batch whose sha256 matches asset.hash", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
+    const landingRoot = join(root, "in");
+    const sent: { what: string }[] = [];
+    const hub = createFilesHub({
+        stageRoot: join(root, "stage"),
+        landingRoot,
+        acceptMode: "manual",
+        senderId: "L-110",
+        sendPacket: async (p) => {
+            sent.push(p as { what: string });
+        },
+    });
+    await hub.handleIncomingOffer(integrityOffer({
+        transferId: "ok-hash",
+        hash: createHash("sha256").update("hello").digest("hex"),
+        size: 5,
+        data: Buffer.from("hello").toString("base64"),
+    }) as never);
+    await hub.acceptIncomingOffer("ok-hash");
+    const { readFile } = await import("node:fs/promises");
+    assert.equal(String(await readFile(join(landingRoot, "ok-hash", "hello.txt"))), "hello");
+    assert.ok(sent.some((p) => p.what === "files:done"));
+    await rm(root, { recursive: true, force: true });
+});
+
+test("acceptIncomingOffer rejects a batch whose sha256 does not match asset.hash", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
+    const landingRoot = join(root, "in");
+    const sent: { what: string; payload: { transferId?: string; reason?: string } }[] = [];
+    const hub = createFilesHub({
+        stageRoot: join(root, "stage"),
+        landingRoot,
+        acceptMode: "manual",
+        senderId: "L-110",
+        sendPacket: async (p) => {
+            sent.push(p as { what: string; payload: { transferId?: string; reason?: string } });
+        },
+    });
+    await hub.handleIncomingOffer(integrityOffer({
+        transferId: "bad-hash",
+        hash: createHash("sha256").update("other bytes").digest("hex"),
+        size: 5,
+        data: Buffer.from("hello").toString("base64"),
+    }) as never);
+    await assert.rejects(
+        () => hub.acceptIncomingOffer("bad-hash"),
+        /CWSP_FILES_HASH_MISMATCH/,
+    );
+    const errors = sent.filter((p) => p.what === "files:error");
+    assert.equal(errors.length, 1, "files:error must be emitted on integrity failure");
+    assert.equal(errors[0].payload.transferId, "bad-hash");
+    assert.ok(
+        !sent.some((p) => p.what === "files:done"),
+        "a corrupt batch must never be reported done",
+    );
+    await assert.rejects(
+        () => access(join(landingRoot, "bad-hash"), constants.F_OK),
+        /ENOENT/,
+        "corrupt landing dir must be dropped",
+    );
+    await rm(root, { recursive: true, force: true });
+});
+
+test("acceptIncomingOffer falls back to the size hint when asset.hash is not sha256", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
+    const landingRoot = join(root, "in");
+    const hub = createFilesHub({
+        stageRoot: join(root, "stage"),
+        landingRoot,
+        acceptMode: "manual",
+        senderId: "L-110",
+        sendPacket: async () => {
+            /* not asserted */
+        },
+    });
+    await hub.handleIncomingOffer(integrityOffer({
+        transferId: "size-only",
+        hash: "h0",
+        size: 10,
+        data: Buffer.from("hello").toString("base64"),
+    }) as never);
+    await assert.rejects(
+        () => hub.acceptIncomingOffer("size-only"),
+        /CWSP_FILES_SIZE_MISMATCH/,
     );
     await rm(root, { recursive: true, force: true });
 });
