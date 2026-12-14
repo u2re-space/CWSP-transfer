@@ -71,6 +71,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -795,13 +796,31 @@ public final class FilesAcceptRunner {
         // batches twice into RAM (L-196 OOM → Accepting… forever).
         long expected = asset.optLong("size", 0L);
         if (expected <= 0L) expected = estimateBatchBytes(batch);
-        long got = writeAssetToFile(app, asset, blobFile, sender, expected, progress);
+        String url = asset.optString("url", "");
+        JSONArray urlsArr = asset.optJSONArray("urls");
+        boolean hasUrl = (url != null && !url.isEmpty())
+                || (urlsArr != null && urlsArr.length() > 0);
+        long got;
+        if (hasUrl) {
+            // WHY: one byte path for URL batches — download into the resume part
+            // (resumable, verified), then move it into the incoming blob.
+            got = downloadBatchToPart(
+                    app,
+                    progress != null ? progress.transferId : "",
+                    batch,
+                    asset,
+                    blobFile,
+                    sender,
+                    progress);
+        } else {
+            got = writeAssetToFile(app, asset, blobFile, sender, expected, progress);
+            // INVARIANT: verify before the batch counts as landed / gets unpacked.
+            verifyBatchIntegrity(blobFile, asset, batchId);
+        }
         if (!blobFile.isFile() || blobFile.length() <= 0) {
             throw new Exception("CWSP_FILES_EMPTY_ASSET:" + batchId
                     + " (large batch needs putBlob/HTTP on LAN)");
         }
-        // INVARIANT: verify before the batch counts as landed / gets unpacked.
-        verifyBatchIntegrity(blobFile, asset, batchId);
         // Prefer on-disk length (authoritative) over offer size hints.
         long landed = blobFile.length();
         if (progress != null) {
@@ -861,6 +880,214 @@ public final class FilesAcceptRunner {
         } catch (Throwable ignored) { /* best-effort */ }
     }
 
+    // -----------------------------------------------------------------------
+    // Resumable Accept: partial batches live in a content-addressed resume
+    // store, so a dropped connection, a hedge leg switch, or a later Accept of
+    // the same bytes continues instead of restarting. The pure decisions
+    // (inspection, verification, sidecar) live in FilesResumePart.
+    // -----------------------------------------------------------------------
+
+    private static final String RESUME_DIR = ".resume";
+    private static final int MAX_DOWNLOAD_ATTEMPTS = 4;
+    private static final int MAX_REPAIR_ROUNDS = 2;
+
+    private static int manifestChunkSize(JSONObject batch) {
+        return batch != null ? batch.optInt("chunkSize", 0) : 0;
+    }
+
+    /** Per-chunk sha256 list, or empty when any entry is not full sha256 hex. */
+    private static List<String> manifestChunkHashes(JSONObject batch) {
+        JSONArray arr = batch != null ? batch.optJSONArray("chunkHashes") : null;
+        if (arr == null || arr.length() == 0) return Collections.emptyList();
+        List<String> out = new ArrayList<>(arr.length());
+        for (int i = 0; i < arr.length(); i++) {
+            String hash = arr.optString(i, "").trim().toLowerCase(Locale.US);
+            if (!FilesResumePart.isSha256Hex(hash)) return Collections.emptyList();
+            out.add(hash);
+        }
+        return out;
+    }
+
+    private static File resumeDir(Context app) {
+        File dir = new File(FilesStorage.resolveIncomingTempRoot(app), RESUME_DIR);
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private static void dropResumePart(File part, File sidecar) {
+        deleteQuietly(part);
+        deleteQuietly(sidecar);
+    }
+
+    /** Best-effort TTL sweep so abandoned parts cannot fill the disk. */
+    private static void gcResumeDir(Context app) {
+        try {
+            File[] kids = resumeDir(app).listFiles();
+            if (kids == null) return;
+            long now = System.currentTimeMillis();
+            for (File kid : kids) {
+                if (kid != null && now - kid.lastModified() > FilesResumePart.TTL_MS) {
+                    deleteQuietly(kid);
+                }
+            }
+        } catch (Throwable ignored) { /* best-effort */ }
+    }
+
+    /**
+     * Make the resume part usable for THIS batch: a part from other bytes is
+     * dropped, and with a manifest only the verified chunk prefix is kept.
+     */
+    private static void prepareResumePart(
+            Context app, File part, File sidecar, JSONObject batch, JSONObject asset
+    ) throws Exception {
+        String declaredHash = asset.optString("hash", "").trim().toLowerCase(Locale.US);
+        long declaredSize = asset.optLong("size", 0L);
+        int chunkSize = manifestChunkSize(batch);
+        List<String> hashes = manifestChunkHashes(batch);
+        FilesResumePart.Sidecar state = FilesResumePart.readSidecar(sidecar);
+        boolean usable = state != null
+                && declaredHash.equals(state.hash)
+                && declaredSize == state.size;
+        if (!usable) {
+            deleteQuietly(part);
+        } else if (chunkSize > 0 && !hashes.isEmpty() && part.isFile() && part.length() > 0L) {
+            FilesResumePart.Inspection inspection =
+                    FilesResumePart.inspect(part, chunkSize, hashes);
+            if (!inspection.badChunks.isEmpty()) {
+                FilesResumePart.truncate(part, (long) inspection.badChunks.get(0) * chunkSize);
+            }
+        }
+        FilesResumePart.writeSidecar(sidecar, new FilesResumePart.Sidecar(
+                declaredHash, declaredSize, chunkSize, System.currentTimeMillis()));
+        gcResumeDir(app);
+    }
+
+    /**
+     * Download a URL batch into its resume part, continuing from what is
+     * already there, verify it (refetching only bad chunks), and move it into
+     * the incoming blob.
+     *
+     * @return bytes in the incoming blob
+     */
+    private static long downloadBatchToPart(
+            Context app,
+            String transferId,
+            JSONObject batch,
+            JSONObject asset,
+            File blobFile,
+            String sender,
+            ByteProgress progress
+    ) throws Exception {
+        long declaredSize = asset.optLong("size", 0L);
+        String declaredHash = asset.optString("hash", "").trim().toLowerCase(Locale.US);
+        String url = rewriteLoopbackBlobUrl(asset.optString("url", ""), sender);
+        JSONArray urlsArr = asset.optJSONArray("urls");
+        String key = FilesResumePart.resumeKey(
+                declaredHash, transferId, batch.optString("batchId", ""));
+        File dir = resumeDir(app);
+        File part = new File(dir, key + ".part");
+        File sidecar = new File(dir, key + ".json");
+        prepareResumePart(app, part, sidecar, batch, asset);
+
+        Exception last = null;
+        for (int attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt++) {
+            long have = part.isFile() ? part.length() : 0L;
+            if (declaredSize > 0L && have == declaredSize) {
+                last = null;
+                break;
+            }
+            if (declaredSize > 0L && have > declaredSize) FilesResumePart.truncate(part, 0L);
+            try {
+                httpGetToFile(url, part, declaredSize, progress, urlsArr, sender, app,
+                        GetMode.resume());
+                long now = part.isFile() ? part.length() : 0L;
+                if (declaredSize <= 0L || now == declaredSize) {
+                    last = null;
+                    break;
+                }
+                last = new Exception("CWSP_FILES_SHORT_BODY:" + now + "/" + declaredSize);
+            } catch (Exception e) {
+                last = e;
+                // The server's blob is shorter than our part — start over once.
+                if (e.getMessage() != null && e.getMessage().contains("CWSP_FILES_HTTP_416")) {
+                    FilesResumePart.truncate(part, 0L);
+                }
+            }
+            Log.w(TAG, "accept resume retry batch=" + batch.optString("batchId", "")
+                    + " attempt=" + attempt
+                    + " have=" + (part.isFile() ? part.length() : 0L)
+                    + " err=" + (last != null ? last.getMessage() : ""));
+        }
+        if (last != null) throw last;
+
+        verifyOrRepairPart(app, batch, asset, part, sidecar, url, urlsArr, sender, progress);
+        if (blobFile.exists()) deleteQuietly(blobFile);
+        if (!part.renameTo(blobFile)) {
+            copyFileReplace(part, blobFile);
+            deleteQuietly(part);
+        }
+        deleteQuietly(sidecar);
+        return blobFile.isFile() ? blobFile.length() : 0L;
+    }
+
+    /**
+     * Verify the part against the offer; on failure refetch only the chunks the
+     * manifest marks bad/missing. Without a manifest there is nothing to
+     * locate, so the part is dropped and the failure surfaces.
+     */
+    private static void verifyOrRepairPart(
+            Context app,
+            JSONObject batch,
+            JSONObject asset,
+            File part,
+            File sidecar,
+            String url,
+            JSONArray urlsArr,
+            String sender,
+            ByteProgress progress
+    ) throws Exception {
+        String declaredHash = asset.optString("hash", "").trim().toLowerCase(Locale.US);
+        long declaredSize = asset.optLong("size", 0L);
+        int chunkSize = manifestChunkSize(batch);
+        List<String> hashes = manifestChunkHashes(batch);
+
+        FilesResumePart.Inspection inspection =
+                FilesResumePart.inspect(part, chunkSize, hashes);
+        String failure = FilesResumePart.verify(inspection, declaredHash, declaredSize);
+        if (failure == null) return;
+        if (chunkSize <= 0 || hashes.isEmpty()) {
+            dropResumePart(part, sidecar);
+            throw new Exception(failure);
+        }
+
+        List<String> candidates = PathCapabilityMesh.filterCandidates(
+                buildBlobFetchCandidates(url, urlsArr, sender, app), app);
+        for (int round = 0; round < MAX_REPAIR_ROUNDS && failure != null; round++) {
+            if (inspection.badChunks.isEmpty()) break;
+            // Ascending order: missing chunks are always a suffix, so a refill
+            // never leaves a hole before it.
+            Collections.sort(inspection.badChunks);
+            Log.w(TAG, "accept chunk repair batch=" + batch.optString("batchId", "")
+                    + " round=" + round + " bad=" + inspection.badChunks.size()
+                    + " reason=" + failure);
+            for (int index : inspection.badChunks) {
+                long start = (long) index * chunkSize;
+                if (start >= declaredSize) continue;
+                long end = Math.min(start + chunkSize, declaredSize) - 1L;
+                httpGetRangeToFile(candidates, part, start, end, progress);
+            }
+            inspection = FilesResumePart.inspect(part, chunkSize, hashes);
+            failure = FilesResumePart.verify(inspection, declaredHash, declaredSize);
+        }
+        if (failure != null) {
+            dropResumePart(part, sidecar);
+            throw new Exception(failure);
+        }
+    }
+
     /**
      * Resolve asset bytes onto {@code dest}: sidecar → embed data → HTTP url.
      * @return bytes written (best-effort)
@@ -891,18 +1118,8 @@ public final class FilesAcceptRunner {
             writeBytes(dest, bytes);
             return bytes != null ? bytes.length : 0L;
         }
-        String url = asset.optString("url", "");
-        org.json.JSONArray urlsArr = asset.optJSONArray("urls");
-        if ((url != null && !url.isEmpty()) || (urlsArr != null && urlsArr.length() > 0)) {
-            return httpGetToFile(
-                    rewriteLoopbackBlobUrl(url, sender),
-                    dest,
-                    expectedSize,
-                    progress,
-                    urlsArr,
-                    sender,
-                    app);
-        }
+        // URL batches never come here — materializeBatch routes them through the
+        // resumable download (downloadBatchToPart).
         throw new Exception("CWSP_FILES_NO_DATA_OR_URL");
     }
 
@@ -958,6 +1175,20 @@ public final class FilesAcceptRunner {
             String sender,
             Context app
     ) throws Exception {
+        return httpGetToFile(urlStr, dest, expectedSize, progress, urlsArr, sender, app,
+                GetMode.full());
+    }
+
+    private static long httpGetToFile(
+            String urlStr,
+            File dest,
+            long expectedSize,
+            ByteProgress progress,
+            org.json.JSONArray urlsArr,
+            String sender,
+            Context app,
+            GetMode mode
+    ) throws Exception {
         List<String> candidates = buildBlobFetchCandidates(urlStr, urlsArr, sender, app);
         // WHY: continuous path mesh — drop known-down Cap Control before hedge.
         candidates = PathCapabilityMesh.filterCandidates(candidates, app);
@@ -979,12 +1210,40 @@ public final class FilesAcceptRunner {
             }
         }
         if (peer.isEmpty()) {
-            return httpGetSequential(gateway, dest, expectedSize, progress);
+            return httpGetSequential(gateway, dest, expectedSize, progress, mode);
         }
         if (gateway.isEmpty()) {
-            return httpGetSequential(peer, dest, expectedSize, progress);
+            return httpGetSequential(peer, dest, expectedSize, progress, mode);
         }
-        return httpGetHedged(peer, gateway, dest, expectedSize, progress);
+        return httpGetHedged(peer, gateway, dest, expectedSize, progress, mode);
+    }
+
+    /**
+     * Fetch one inclusive byte slice and write it at its offset in {@code dest}.
+     * WHY: per-chunk repair after an integrity failure must not re-download the
+     * whole batch. A server that ignores Range answers 200 and replaces the
+     * whole file, which the caller re-verifies.
+     */
+    private static void httpGetRangeToFile(
+            List<String> candidates,
+            File dest,
+            long start,
+            long end,
+            ByteProgress progress
+    ) throws Exception {
+        Exception last = null;
+        for (String candidate : candidates) {
+            try {
+                httpGetToFileOnce(candidate, dest, end - start + 1L, progress,
+                        null, null, null, GetMode.range(start, end));
+                return;
+            } catch (Exception e) {
+                last = e;
+                Log.w(TAG, "httpGet range candidate failed url=" + candidate
+                        + " range=" + start + "-" + end + " err=" + e.getMessage());
+            }
+        }
+        throw last != null ? last : new Exception("CWSP_FILES_HTTP_UNREACHABLE");
     }
 
     /**
@@ -1053,12 +1312,14 @@ public final class FilesAcceptRunner {
             List<String> urls,
             File dest,
             long expectedSize,
-            ByteProgress progress
+            ByteProgress progress,
+            GetMode mode
     ) throws Exception {
         Exception last = null;
         for (String candidate : urls) {
             try {
-                return httpGetToFileOnce(candidate, dest, expectedSize, progress);
+                return httpGetToFileOnce(candidate, dest, expectedSize, progress,
+                        null, null, null, mode);
             } catch (Exception e) {
                 last = e;
                 Log.w(TAG, "httpGet candidate failed url=" + candidate + " err=" + e.getMessage());
@@ -1070,6 +1331,9 @@ public final class FilesAcceptRunner {
     /**
      * Peer class vs gateway class race. First HTTP 2xx that claims the body wins;
      * loser connections are disconnected before they write progress bytes.
+     * INVARIANT: only the claim holder writes to {@code dest}, and every candidate
+     * starts from the CURRENT dest length — a candidate that takes over after a
+     * failed one continues the batch instead of restarting it.
      * INVARIANT: latch completes on win OR when BOTH classes are exhausted —
      * never when only gateway fails while peer is still trying (that caused
      * false UNREACHABLE while peer LAN GET was mid-flight).
@@ -1079,7 +1343,8 @@ public final class FilesAcceptRunner {
             List<String> gateway,
             File dest,
             long expectedSize,
-            ByteProgress progress
+            ByteProgress progress,
+            GetMode mode
     ) throws Exception {
         final AtomicReference<String> winner = new AtomicReference<>(null);
         final AtomicLong bytesOut = new AtomicLong(-1L);
@@ -1103,29 +1368,15 @@ public final class FilesAcceptRunner {
             List<String> peerUrls = peer != null ? peer : Collections.emptyList();
             for (String candidate : peerUrls) {
                 if (winner.get() != null) break;
-                File tmp = new File(dest.getAbsolutePath() + ".hedge-peer-"
-                        + UUID.randomUUID().toString().substring(0, 8));
                 try {
                     long n = httpGetToFileOnce(
-                            candidate, tmp, expectedSize, progress, winner, "peer", live);
-                    if (!"peer".equals(winner.get())) {
-                        // lost race after write — discard
-                        //noinspection ResultOfMethodCallIgnored
-                        tmp.delete();
-                        break;
-                    }
-                    if (!tmp.renameTo(dest)) {
-                        copyFileReplace(tmp, dest);
-                        //noinspection ResultOfMethodCallIgnored
-                        tmp.delete();
-                    }
+                            candidate, dest, expectedSize, progress, winner, "peer", live, mode);
+                    if (!"peer".equals(winner.get())) break;
                     bytesOut.set(n);
                     Log.i(TAG, "httpGet hedge win who=peer url=" + candidate);
                     done.countDown();
                     return;
                 } catch (Exception e) {
-                    //noinspection ResultOfMethodCallIgnored
-                    tmp.delete();
                     if (winner.get() != null && !"peer".equals(winner.get())) break;
                     last = e;
                     Log.w(TAG, "httpGet peer candidate failed url=" + candidate
@@ -1165,28 +1416,15 @@ public final class FilesAcceptRunner {
             Exception last = null;
             for (String candidate : gwUrls) {
                 if (winner.get() != null) break;
-                File tmp = new File(dest.getAbsolutePath() + ".hedge-gw-"
-                        + UUID.randomUUID().toString().substring(0, 8));
                 try {
                     long n = httpGetToFileOnce(
-                            candidate, tmp, expectedSize, progress, winner, "gateway", live);
-                    if (!"gateway".equals(winner.get())) {
-                        //noinspection ResultOfMethodCallIgnored
-                        tmp.delete();
-                        break;
-                    }
-                    if (!tmp.renameTo(dest)) {
-                        copyFileReplace(tmp, dest);
-                        //noinspection ResultOfMethodCallIgnored
-                        tmp.delete();
-                    }
+                            candidate, dest, expectedSize, progress, winner, "gateway", live, mode);
+                    if (!"gateway".equals(winner.get())) break;
                     bytesOut.set(n);
                     Log.i(TAG, "httpGet hedge win who=gateway url=" + candidate);
                     done.countDown();
                     return;
                 } catch (Exception e) {
-                    //noinspection ResultOfMethodCallIgnored
-                    tmp.delete();
                     if (winner.get() != null && !"gateway".equals(winner.get())) break;
                     last = e;
                     Log.w(TAG, "httpGet gateway candidate failed url=" + candidate
@@ -1392,6 +1630,35 @@ public final class FilesAcceptRunner {
      * @param who    "peer" | "gateway" when racing
      * @param live   live connections to disconnect on lost race
      */
+    /** How a GET writes into {@code dest}. */
+    private static final class GetMode {
+        final boolean resume;
+        final boolean bounded;
+        final long rangeStart;
+        final long rangeEnd;
+
+        private GetMode(boolean resume, boolean bounded, long rangeStart, long rangeEnd) {
+            this.resume = resume;
+            this.bounded = bounded;
+            this.rangeStart = rangeStart;
+            this.rangeEnd = rangeEnd;
+        }
+
+        static GetMode full() {
+            return new GetMode(false, false, 0L, 0L);
+        }
+
+        /** Continue from the bytes already in {@code dest} (Range + append). */
+        static GetMode resume() {
+            return new GetMode(true, false, 0L, 0L);
+        }
+
+        /** Fetch exactly this inclusive slice and write it at its offset. */
+        static GetMode range(long start, long end) {
+            return new GetMode(false, true, start, end);
+        }
+    }
+
     private static long httpGetToFileOnce(
             String urlStr,
             File dest,
@@ -1401,11 +1668,30 @@ public final class FilesAcceptRunner {
             String who,
             List<HttpURLConnection> live
     ) throws Exception {
+        return httpGetToFileOnce(urlStr, dest, expectedSize, progress, winner, who, live,
+                GetMode.full());
+    }
+
+    private static long httpGetToFileOnce(
+            String urlStr,
+            File dest,
+            long expectedSize,
+            ByteProgress progress,
+            AtomicReference<String> winner,
+            String who,
+            List<HttpURLConnection> live,
+            GetMode mode
+    ) throws Exception {
         String tid = progress != null ? progress.transferId : "";
         FilesTransferControl.throwIfAborted(tid);
         if (winner != null && winner.get() != null && (who == null || !who.equals(winner.get()))) {
             throw new Exception("CWSP_FILES_HEDGE_LOST");
         }
+        // WHY: the resume offset is read BEFORE the request — a candidate that
+        // takes over after a failed one continues the batch instead of restarting.
+        long start = mode.bounded
+                ? mode.rangeStart
+                : (mode.resume && dest.isFile() ? dest.length() : 0L);
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         int connectMs = HTTP_CONNECT_MS;
         try {
@@ -1419,6 +1705,11 @@ public final class FilesAcceptRunner {
         conn.setReadTimeout(resolveReadTimeoutMs(expectedSize));
         conn.setInstanceFollowRedirects(true);
         conn.setRequestMethod("GET");
+        if (mode.bounded) {
+            conn.setRequestProperty("Range", "bytes=" + mode.rangeStart + "-" + mode.rangeEnd);
+        } else if (start > 0L) {
+            conn.setRequestProperty("Range", "bytes=" + start + "-");
+        }
         if (conn instanceof HttpsURLConnection) {
             // COMPAT: gateway uses fleet self-signed certs (same as APK update).
             applyInsecureTls((HttpsURLConnection) conn);
@@ -1448,6 +1739,9 @@ public final class FilesAcceptRunner {
                 throw new Exception("CWSP_FILES_HTTP_" + code
                         + " (desk blob auth — redeploy Neutralino control with token-only files-blob)");
             }
+            if (code == 416) {
+                throw new Exception("CWSP_FILES_HTTP_416");
+            }
             if (code < 200 || code >= 300) {
                 throw new Exception("CWSP_FILES_HTTP_" + code);
             }
@@ -1466,31 +1760,61 @@ public final class FilesAcceptRunner {
                     contentLen = conn.getContentLength();
                 }
             } catch (Throwable ignored) { /* */ }
+            // 206 = the slice we asked for; 200 = Range ignored → whole blob.
+            boolean partial = code == 206 && (mode.bounded || start > 0L);
+            long base = partial ? start : 0L;
             if (progress != null) {
-                long known = Math.max(contentLen, expectedSize);
+                long known = partial
+                        ? base + contentLen
+                        : Math.max(contentLen, expectedSize);
                 if (known > 0) progress.ensureTotalAtLeast(progress.completedBytes + known);
             }
             long written = 0L;
-            try (FileOutputStream fos = new FileOutputStream(dest)) {
+            long remaining = mode.bounded && partial
+                    ? (mode.rangeEnd - mode.rangeStart + 1L)
+                    : Long.MAX_VALUE;
+            java.io.RandomAccessFile raf = null;
+            FileOutputStream fos = null;
+            try {
+                OutputStream os;
+                if (mode.bounded && partial) {
+                    raf = new java.io.RandomAccessFile(dest, "rw");
+                    raf.seek(mode.rangeStart);
+                    os = java.nio.channels.Channels.newOutputStream(raf.getChannel());
+                } else {
+                    fos = new FileOutputStream(dest, partial);
+                    os = fos;
+                }
                 byte[] buf = new byte[64 * 1024];
                 int n;
-                while ((n = in.read(buf)) > 0) {
+                while (written < remaining && (n = in.read(buf)) > 0) {
                     FilesTransferControl.throwIfAborted(tid);
                     if (winner != null && who != null && !who.equals(winner.get())) {
                         throw new Exception("CWSP_FILES_HEDGE_LOST");
                     }
-                    fos.write(buf, 0, n);
-                    written += n;
+                    int take = (int) Math.min((long) n, remaining - written);
+                    os.write(buf, 0, take);
+                    written += take;
                     if (progress != null) {
-                        progress.reportInFlight(written);
+                        progress.reportInFlight(base + written);
                     }
                 }
+                os.flush();
             } catch (java.io.IOException e) {
                 if (FilesTransferControl.isAborted(tid)) throw new Exception("CWSP_FILES_ABORTED");
                 throw e;
+            } finally {
+                // WHY: close (never discard) — bytes already written are the
+                // resume point for the next attempt.
+                if (fos != null) {
+                    try { fos.close(); } catch (Throwable ignored) { /* */ }
+                }
+                if (raf != null) {
+                    try { raf.close(); } catch (Throwable ignored) { /* */ }
+                }
             }
             if (progress != null) {
-                progress.reportInFlight(written);
+                progress.reportInFlight(base + written);
             }
             return written;
         } finally {

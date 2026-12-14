@@ -34,10 +34,14 @@ STAGE_NAMES_SRC="$ANDROID_SRC/emission/FilesStageNames.java"
 BATCH_MAT_SRC="$ANDROID_SRC/emission/FilesBatchMaterializer.java"
 INGRESS_JSON_SRC="$ANDROID_SRC/emission/FilesIngressJson.java"
 BATCH_MAT_TEST="$TEST_SRC/emission/FilesBatchMaterializerTest.java"
+# Resumable Accept core (no android.*): inspection / verification / sidecar.
+RESUME_PART_SRC="$ANDROID_SRC/emission/FilesResumePart.java"
+RESUME_PART_TEST="$TEST_SRC/emission/FilesResumePartTest.java"
 
 for f in "$MERGE_SRC" "$MERGE_TEST" "$CLIP_EXEC" "$CLIP_IMG" "$CLIP_FILE" "$CLIP_TEST" \
          "$STAGE_LIMITS_SRC" "$STAGE_LIMITS_TEST" "$STAGE_NAMES_SRC" \
-         "$BATCH_MAT_SRC" "$INGRESS_JSON_SRC" "$BATCH_MAT_TEST"; do
+         "$BATCH_MAT_SRC" "$INGRESS_JSON_SRC" "$BATCH_MAT_TEST" \
+         "$RESUME_PART_SRC" "$RESUME_PART_TEST"; do
   if [[ ! -f "$f" ]]; then
     echo "FAIL: missing $f" >&2
     exit 1
@@ -55,7 +59,8 @@ javac -Xlint:none -d "$OUT_DIR" \
   "$MERGE_SRC" "$MERGE_TEST" \
   "$CLIP_IMG" "$CLIP_FILE" "$CLIP_EXEC" "$CLIP_TEST" \
   "$STAGE_LIMITS_SRC" "$STAGE_NAMES_SRC" "$STAGE_LIMITS_TEST" \
-  "$BATCH_MAT_SRC" "$INGRESS_JSON_SRC" "$BATCH_MAT_TEST"
+  "$BATCH_MAT_SRC" "$INGRESS_JSON_SRC" "$BATCH_MAT_TEST" \
+  "$RESUME_PART_SRC" "$RESUME_PART_TEST"
 
 echo ">> Running core.MergeTest…"
 java -cp "$OUT_DIR" core.MergeTest
@@ -68,5 +73,8 @@ java -cp "$OUT_DIR" emission.FilesIngressTest
 
 echo ">> Running emission.FilesBatchMaterializerTest…"
 java -cp "$OUT_DIR" emission.FilesBatchMaterializerTest
+
+echo ">> Running emission.FilesResumePartTest…"
+java -cp "$OUT_DIR" emission.FilesResumePartTest
 
 echo ">> Pure Java android check: OK"

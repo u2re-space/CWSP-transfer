@@ -937,11 +937,14 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
         const declaredHash = String(batch.asset.hash || "").trim().toLowerCase();
         const declaredSize = Number(batch.asset.size) || 0;
         const verify = (inspection: { size: number; wholeHash: string }): Error | null => {
+            // The sender's sha256 wins; the size hint only guards hash-less offers.
+            if (SHA256_HEX_RE.test(declaredHash)) {
+                return inspection.wholeHash === declaredHash
+                    ? null
+                    : new Error("CWSP_FILES_HASH_MISMATCH");
+            }
             if (declaredSize > 0 && inspection.size !== declaredSize) {
                 return new Error(`CWSP_FILES_SIZE_MISMATCH:${inspection.size}/${declaredSize}`);
-            }
-            if (SHA256_HEX_RE.test(declaredHash) && inspection.wholeHash !== declaredHash) {
-                return new Error("CWSP_FILES_HASH_MISMATCH");
             }
             return null;
         };
