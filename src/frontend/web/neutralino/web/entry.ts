@@ -276,7 +276,13 @@ async function boot(): Promise<void> {
     }
 
     refreshControlAuthInBackground();
-    await bootMinimal(document.body, "network");
+    // WHY: the artificial frame + emergency titlebar are built by an INLINE script in
+    // index.html, so they exist even when this bundle fails to boot. The shell mounts
+    // inside that frame when it is present, and falls back to the bare body otherwise.
+    await bootMinimal(
+        document.getElementById("cwsp-frame-content") ?? document.body,
+        "network"
+    );
     try {
         document.getElementById("cwsp-boot-fallback")?.remove();
     } catch {

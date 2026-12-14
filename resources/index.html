@@ -31,10 +31,6 @@
       (injected by scripts/build-neutralino.mjs after Neutralino.init).
       INVARIANT: modes.window.exitProcessOnClose must be false or hide() never runs.
       INVARIANT: tray is always-on from boot — not only after Close.
-      NOTE: do NOT make this document transparent/fullscreen — that belonged to the
-      independent clipboard-prompt toast (resources/clipboard-prompt/), not the main shell.
-      A mistaken transparent main index + invalid --mode=popup produced a maximized
-      clear taskbar window that looked like a broken toast.
     -->
     <script>
       window.CWSP_ICON = "/resources/icons/appIcon.png";
@@ -53,6 +49,191 @@
 
     <!-- WHY: static Neutralino shell boots minimal+network+settings (AirPad disabled). -->
     <!-- Neutralino.js + init + tray are injected post-Vite by scripts/build-neutralino.mjs -->
-    <script type="module" src="./assets/cwsp-app.js"></script>
+<!--
+      FIND:neutralino-titlebar
+      WHY THIS IS INLINE AND NOT IN THE BUNDLE: the window is fullScreen + borderless +
+      alwaysOnTop, so the OS provides no close affordance at all. A previous attempt put
+      the titlebar inside the app bundle — when the app failed to boot, there was no way
+      to close the window and the machine had to be force-shut-down. This script is plain
+      HTML: it renders and wires itself with NO dependency on the app, on the module
+      graph, or on any chunk loading correctly.
+      INVARIANT: the emergency paths below must keep working even if every asset 404s.
+      INVARIANT: do not move this into a module / bundle.
+    -->
+    <script>
+      (function () {
+        "use strict";
+        var TITLEBAR_PX = 32;
+
+        var css = document.createElement("style");
+        css.textContent =
+          ":root{--cwsp-titlebar:" + TITLEBAR_PX + "px}" +
+          "html,body{margin:0;height:100%;background:#0b0d12}" +
+          "#cwsp-frame-content{position:fixed;top:var(--cwsp-titlebar);left:0;right:0;bottom:0;" +
+          "box-sizing:border-box;overflow:hidden;background:#12141a;" +
+          "border-left:1px solid rgba(255,255,255,.1);border-right:1px solid rgba(255,255,255,.1)}" +
+          "#cwsp-frame-titlebar{position:fixed;top:0;left:0;right:0;height:var(--cwsp-titlebar);" +
+          "z-index:2147483647;display:flex;align-items:center;gap:8px;padding:0 4px 0 10px;" +
+          "box-sizing:border-box;background:#161922;border-bottom:1px solid rgba(255,255,255,.12);" +
+          "color:#e8eaed;font:600 12px/1 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
+          "user-select:none;cursor:default}" +
+          "#cwsp-frame-titlebar .ico{width:16px;height:16px;border-radius:3px;object-fit:contain;pointer-events:none}" +
+          "#cwsp-frame-titlebar .ttl{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;" +
+          "white-space:nowrap;pointer-events:none}" +
+          "#cwsp-frame-titlebar .acts{display:flex;align-items:stretch;height:100%}" +
+          "#cwsp-frame-titlebar button{appearance:none;border:0;background:transparent;color:inherit;" +
+          "width:42px;height:100%;font:13px/1 'Segoe UI Symbol','Segoe UI',sans-serif;cursor:pointer}" +
+          "#cwsp-frame-titlebar button:hover{background:rgba(255,255,255,.12)}" +
+          "#cwsp-frame-titlebar button.kill:hover{background:#d94a4a;color:#fff}";
+        document.head.appendChild(css);
+
+        // ---------------------------------------------------------------- content mount
+        // WHY: the shell must mount INSIDE this box so the titlebar never overlays it.
+        var content = document.createElement("div");
+        content.id = "cwsp-frame-content";
+        document.body.appendChild(content);
+
+        // ---------------------------------------------------------------- neutralino access
+        function nl() {
+          try { return window.Neutralino || null; } catch (e) { return null; }
+        }
+        function call(path, arg) {
+          var n = nl();
+          if (!n) return Promise.resolve(null);
+          var parts = path.split(".");
+          var obj = n;
+          for (var i = 0; i < parts.length; i++) {
+            obj = obj && obj[parts[i]];
+            if (!obj) return Promise.resolve(null);
+          }
+          try {
+            var out = arg === undefined ? obj.call(n) : obj.call(n, arg);
+            return Promise.resolve(out).catch(function () { return null; });
+          } catch (e) {
+            return Promise.resolve(null);
+          }
+        }
+        function initNeutralino() {
+          var n = nl();
+          if (!n || !n.init) return;
+          try { n.init(); } catch (e) { /* chrome.js also calls init; idempotent */ }
+        }
+        /** Poll until the client library is injected — never block the frame on it. */
+        function whenNeutralino(fn) {
+          var tries = 0;
+          (function tick() {
+            if (nl()) { initNeutralino(); fn(); return; }
+            if (++tries > 60) return;
+            setTimeout(tick, 100);
+          })();
+        }
+
+        // ---------------------------------------------------------------- titlebar
+        var bar = document.createElement("header");
+        bar.id = "cwsp-frame-titlebar";
+
+        var ico = document.createElement("img");
+        ico.className = "ico";
+        ico.alt = "";
+        ico.src = "/resources/icons/appIcon.png";
+        ico.addEventListener("error", function () { ico.remove(); });
+
+        var ttl = document.createElement("span");
+        ttl.className = "ttl";
+        ttl.textContent = "CWSP Neutralino";
+
+        var acts = document.createElement("div");
+        acts.className = "acts";
+
+        function mkBtn(glyph, label, cls, handler) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.className = cls || "";
+          b.title = label;
+          b.setAttribute("aria-label", label);
+          b.textContent = glyph;
+          b.addEventListener("click", function (ev) { ev.stopPropagation(); handler(); });
+          // WHY: a drag region must never start a drag from a control.
+          b.addEventListener("pointerdown", function (ev) { ev.stopPropagation(); });
+          return b;
+        }
+
+        function toggleFullScreen() {
+          call("window.isFullScreen").then(function (full) {
+            return full ? call("window.exitFullScreen") : call("window.setFullScreen");
+          });
+        }
+
+        acts.appendChild(mkBtn("\u2500", "Minimize", "", function () { call("window.minimize"); }));
+        acts.appendChild(mkBtn("\u25A1", "Maximize / restore", "", toggleFullScreen));
+        // INVARIANT: hide-to-tray by default (cwsp-window-chrome.js owns the tray).
+        acts.appendChild(mkBtn("\u2715", "Close to tray", "", function () { call("window.hide"); }));
+        // Emergency kill — never hide. This is the button that must always work.
+        acts.appendChild(mkBtn("\u23FB", "Quit app (emergency)", "kill", function () {
+          call("app.exit");
+        }));
+
+        bar.appendChild(ico);
+        bar.appendChild(ttl);
+        bar.appendChild(acts);
+        bar.addEventListener("dblclick", toggleFullScreen);
+        document.body.appendChild(bar);
+
+        // ---------------------------------------------------------------- drag
+        function wireDrag() {
+          var n = nl();
+          if (n && n.window && n.window.setDraggableRegion) {
+            try {
+              n.window.setDraggableRegion(bar, { exclude: [acts] }).catch(function () {
+                fallbackDrag();
+              });
+              return;
+            } catch (e) { /* fall through */ }
+          }
+          fallbackDrag();
+        }
+        function fallbackDrag() {
+          bar.addEventListener("pointerdown", function (ev) {
+            if (ev.button !== 0) return;
+            if (ev.target && ev.target.closest && ev.target.closest("#cwsp-frame-titlebar .acts")) return;
+            call("window.beginDrag", { 0: ev.screenX, 1: ev.screenY });
+          });
+        }
+
+        // ---------------------------------------------------------------- emergency exits
+        // WHY: with borderless + fullscreen + alwaysOnTop there is no OS close affordance.
+        // These keys must ALWAYS work, including when the app bundle failed to boot.
+        window.addEventListener("keydown", function (ev) {
+          var isF4 = ev.key === "F4" || ev.code === "F4";
+          var quit = (isF4 && (ev.altKey || ev.ctrlKey)) || (ev.ctrlKey && (ev.key === "q" || ev.key === "Q"));
+          if (!quit) return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          call("app.exit");
+        }, true);
+
+        // WHY: WM_CLOSE (taskbar close / Alt+Tab close) is dispatched as `windowClose`
+        // because exitProcessOnClose is false. cwsp-window-chrome.js turns it into
+        // hide-to-tray. If that listener never ran — app dead — the window would stay
+        // forever, which is exactly what happened before. So: if it is still visible
+        // shortly after, treat the close as an emergency exit.
+        whenNeutralino(function () {
+          wireDrag();
+          call("window.getTitle").then(function (t) { if (t) ttl.textContent = t; });
+
+          var n = nl();
+          if (!n || !n.events || !n.events.on) return;
+          n.events.on("windowClose", function () {
+            setTimeout(function () {
+              call("window.isVisible").then(function (visible) {
+                if (visible === true) call("app.exit");
+              });
+            }, 900);
+          });
+        });
+      })();
+    </script>
+
+      <script type="module" src="./assets/cwsp-app.js"></script>
   </body>
 </html>
