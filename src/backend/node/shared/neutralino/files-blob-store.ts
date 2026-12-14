@@ -798,14 +798,69 @@ export async function httpGetFilesBlobToFile(
         onProgress?: FilesBlobGetProgress;
         /** Override hedge delay; 0 = start gateway immediately with peer. */
         hedgeMs?: number;
+        /** Continue from the bytes already in `dest` (Range + append). */
+        resume?: boolean;
+        /** Write exactly this inclusive slice at its offset (chunk repair). */
+        range?: { start: number; end: number };
     },
 ): Promise<void> {
     return httpGetFilesBlobToFileHedged(url, dest, opts);
 }
 
 /**
+ * Fetch one inclusive byte slice and write it at its offset in `dest`.
+ * WHY: per-chunk repair after an integrity failure must not re-download the
+ * whole batch. Candidates are tried in order (no hedge — repair is rare).
+ * A server that ignores Range answers 200 and replaces the whole file, which
+ * the caller re-verifies.
+ */
+export async function httpGetFilesBlobRangeToFile(
+    url: string,
+    dest: string,
+    opts: {
+        urls?: readonly string[];
+        start: number;
+        end: number;
+        timeoutMs?: number;
+        onProgress?: FilesBlobGetProgress;
+    },
+): Promise<void> {
+    const timeoutMs = opts.timeoutMs
+        ?? resolveFilesBlobTransferTimeoutMs(opts.end - opts.start + 1);
+    const candidates = filterCandidatesByCapability(
+        expandFilesBlobFetchUrls(url, opts.urls),
+        getPathCapabilityCache(),
+    );
+    let lastErr: unknown = null;
+    for (const candidate of candidates) {
+        try {
+            await httpGetToFileOnce(candidate, dest, timeoutMs, opts.onProgress, undefined, {
+                range: { start: opts.start, end: opts.end },
+            });
+            return;
+        } catch (err) {
+            lastErr = err;
+            console.warn(
+                JSON.stringify({
+                    channel: "cwsp-files-hub",
+                    event: "blob-get-range-candidate-fail",
+                    url: candidate,
+                    start: opts.start,
+                    end: opts.end,
+                    error: err instanceof Error ? err.message : String(err),
+                }),
+            );
+        }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "fetch failed"));
+}
+
+/**
  * Dual-path Accept: peer/P2P first, then race gateway so WAN does not wait
  * the full private connect timeout on dead Cap-on-LTE LAN URLs.
+ * INVARIANT: only the claim holder writes to `dest`, and every candidate
+ * starts from the CURRENT dest length — a candidate that takes over after a
+ * failed one continues the batch instead of restarting it.
  */
 export async function httpGetFilesBlobToFileHedged(
     url: string,
@@ -817,6 +872,8 @@ export async function httpGetFilesBlobToFileHedged(
         urls?: readonly string[];
         onProgress?: FilesBlobGetProgress;
         hedgeMs?: number;
+        resume?: boolean;
+        range?: { start: number; end: number };
     },
 ): Promise<void> {
     const timeoutMs =
@@ -830,13 +887,14 @@ export async function httpGetFilesBlobToFileHedged(
     const { peer, gateway } = partitionBlobFetchUrls(candidates);
     // WHY: adaptive exclusive window — short hedge stole LAN P2P to gateway.
     const hedgeMs = opts?.hedgeMs ?? resolveFilesBlobHedgeMs(peer);
+    const mode: HttpGetToFileMode = { resume: opts?.resume, range: opts?.range };
 
     if (peer.length === 0) {
-        await httpGetSequentialToFile(gateway, dest, timeoutMs, opts?.onProgress);
+        await httpGetSequentialToFile(gateway, dest, timeoutMs, opts?.onProgress, mode);
         return;
     }
     if (gateway.length === 0) {
-        await httpGetSequentialToFile(peer, dest, timeoutMs, opts?.onProgress);
+        await httpGetSequentialToFile(peer, dest, timeoutMs, opts?.onProgress, mode);
         return;
     }
 
@@ -876,25 +934,6 @@ export async function httpGetFilesBlobToFileHedged(
     };
     const isAborted = (who: "peer" | "gateway") => winner !== null && winner !== who;
 
-    const replaceFile = async (tmp: string, finalDest: string): Promise<void> => {
-        // WHY: Windows rename cannot overwrite an existing dest.
-        try {
-            await unlink(finalDest);
-        } catch {
-            /* */
-        }
-        try {
-            await rename(tmp, finalDest);
-        } catch {
-            await copyFile(tmp, finalDest);
-            try {
-                await unlink(tmp);
-            } catch {
-                /* */
-            }
-        }
-    };
-
     const runClass = async (
         classUrls: string[],
         who: "peer" | "gateway",
@@ -904,24 +943,17 @@ export async function httpGetFilesBlobToFileHedged(
             if (isAborted(who)) {
                 throw new Error("CWSP_FILES_HEDGE_LOST");
             }
-            const tmp = `${dest}.hedge-${who}-${randomBytes(4).toString("hex")}`;
             try {
-                await httpGetToFileOnce(candidate, tmp, timeoutMs, opts?.onProgress, {
+                await httpGetToFileOnce(candidate, dest, timeoutMs, opts?.onProgress, {
                     claimBody: () => claim(who),
                     isAborted: () => isAborted(who),
                     onRegisterDestroy: (destroy) => {
                         destroyFns.push({ who, destroy });
                     },
-                });
+                }, mode);
                 if (winner !== who) {
-                    try {
-                        await unlink(tmp);
-                    } catch {
-                        /* */
-                    }
                     throw new Error("CWSP_FILES_HEDGE_LOST");
                 }
-                await replaceFile(tmp, dest);
                 console.info(
                     JSON.stringify({
                         channel: "cwsp-files-hub",
@@ -932,11 +964,6 @@ export async function httpGetFilesBlobToFileHedged(
                 );
                 return;
             } catch (err) {
-                try {
-                    await unlink(tmp);
-                } catch {
-                    /* */
-                }
                 if (winner && winner !== who) {
                     throw new Error("CWSP_FILES_HEDGE_LOST");
                 }
@@ -1018,11 +1045,12 @@ async function httpGetSequentialToFile(
     dest: string,
     timeoutMs: number,
     onProgress?: FilesBlobGetProgress,
+    mode?: HttpGetToFileMode,
 ): Promise<void> {
     let lastErr: unknown = null;
     for (const candidate of urls) {
         try {
-            await httpGetToFileOnce(candidate, dest, timeoutMs, onProgress);
+            await httpGetToFileOnce(candidate, dest, timeoutMs, onProgress, undefined, mode);
             return;
         } catch (err) {
             lastErr = err;
@@ -1051,13 +1079,34 @@ function connectTimeoutForUrl(urlStr: string): number {
     }
 }
 
-function httpGetToFileOnce(
+/** How a GET writes into `dest`. */
+type HttpGetToFileMode = {
+    /** Continue from the bytes already in `dest` (Range from its length, append). */
+    resume?: boolean;
+    /** Fetch exactly this inclusive slice and write it at its offset. */
+    range?: { start: number; end: number };
+};
+
+async function currentFileLength(filePath: string): Promise<number> {
+    try {
+        return (await stat(filePath)).size;
+    } catch {
+        return 0;
+    }
+}
+
+async function httpGetToFileOnce(
     urlStr: string,
     dest: string,
     timeoutMs: number,
     onProgress?: FilesBlobGetProgress,
     ctl?: HttpGetToFileCtl,
+    mode?: HttpGetToFileMode,
 ): Promise<void> {
+    const bounded = mode?.range;
+    // WHY: the resume offset is read BEFORE the request — a candidate that takes
+    // over after a failed one continues the batch instead of restarting it.
+    const start = bounded ? bounded.start : mode?.resume ? await currentFileLength(dest) : 0;
     return new Promise((resolve, reject) => {
         let settled = false;
         let req: ClientRequest | null = null;
@@ -1074,6 +1123,24 @@ function httpGetToFileOnce(
                 /* */
             }
         };
+        let out: ReturnType<typeof createWriteStream> | null = null;
+        /**
+         * Fail WITHOUT losing bytes already received: end (not destroy) the file
+         * stream so the partial batch is flushed — it is the resume point for
+         * the next attempt.
+         */
+        const fail = (err: unknown): void => {
+            const failure = err instanceof Error ? err : new Error(String(err));
+            if (!out || out.destroyed || out.writableEnded) {
+                done(failure);
+                return;
+            }
+            try {
+                out.end(() => done(failure));
+            } catch {
+                done(failure);
+            }
+        };
         try {
             if (ctl?.isAborted?.()) {
                 done(new Error("CWSP_FILES_HEDGE_LOST"));
@@ -1083,6 +1150,9 @@ function httpGetToFileOnce(
             const isHttps = target.protocol === "https:";
             const reqFn = isHttps ? httpsRequest : httpRequest;
             const connectMs = connectTimeoutForUrl(urlStr);
+            const headers: Record<string, string> = { Accept: "*/*" };
+            if (bounded) headers.Range = `bytes=${bounded.start}-${bounded.end}`;
+            else if (start > 0) headers.Range = `bytes=${start}-`;
             req = reqFn(
                 {
                     protocol: target.protocol,
@@ -1091,7 +1161,7 @@ function httpGetToFileOnce(
                     path: target.pathname + target.search,
                     method: "GET",
                     rejectUnauthorized: false,
-                    headers: { Accept: "*/*" },
+                    headers,
                 },
                 (res: IncomingMessage) => {
                     // Body may be slow on WAN — relax after headers arrive.
@@ -1107,6 +1177,11 @@ function httpGetToFileOnce(
                         return;
                     }
                     const code = res.statusCode || 0;
+                    if (code === 416) {
+                        res.resume();
+                        done(new Error("CWSP_FILES_HTTP_416"));
+                        return;
+                    }
                     if (code < 200 || code >= 300) {
                         res.resume();
                         done(new Error(`CWSP_FILES_HTTP_${code}`));
@@ -1120,18 +1195,20 @@ function httpGetToFileOnce(
                         return;
                     }
                     const declared = Number(res.headers["content-length"]) || 0;
-                    if (!onProgress) {
-                        const out = createWriteStream(dest);
-                        pipeline(res, out)
-                            .then(() => done(null))
-                            .catch((e) => done(e instanceof Error ? e : new Error(String(e))));
-                        return;
-                    }
-                    const out = createWriteStream(dest);
+                    // 206 = the slice we asked for; 200 = Range ignored → whole blob.
+                    const partial = code === 206 && (bounded ? true : start > 0);
+                    const base = partial ? start : 0;
+                    const openOut = (): ReturnType<typeof createWriteStream> =>
+                        bounded && partial
+                            ? createWriteStream(dest, { flags: "r+", start: bounded.start })
+                            : createWriteStream(dest, { flags: partial ? "a" : "w" });
+                    const total = partial ? base + declared : declared;
+                    out = openOut();
                     let written = 0;
                     let lastReport = 0;
                     let lastReportMs = Date.now();
                     const tick = (force = false) => {
+                        if (!onProgress) return;
                         const now = Date.now();
                         if (
                             !force
@@ -1143,7 +1220,7 @@ function httpGetToFileOnce(
                         lastReport = written;
                         lastReportMs = now;
                         try {
-                            onProgress(written, declared > 0 ? declared : written);
+                            onProgress(base + written, total > 0 ? total : base + written);
                         } catch {
                             /* best-effort */
                         }
@@ -1152,7 +1229,7 @@ function httpGetToFileOnce(
                         if (ctl?.isAborted?.()) {
                             destroyReq();
                             try {
-                                out.destroy();
+                                out?.destroy();
                             } catch {
                                 /* */
                             }
@@ -1161,24 +1238,17 @@ function httpGetToFileOnce(
                         }
                         const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
                         written += buf.length;
-                        if (!out.write(buf)) {
+                        if (!out!.write(buf)) {
                             res.pause();
-                            out.once("drain", () => res.resume());
+                            out!.once("drain", () => res.resume());
                         }
                         tick(false);
                     });
                     res.on("end", () => {
                         tick(true);
-                        out.end(() => done(null));
+                        out!.end(() => done(null));
                     });
-                    res.on("error", (e) => {
-                        try {
-                            out.destroy();
-                        } catch {
-                            /* */
-                        }
-                        done(e instanceof Error ? e : new Error(String(e)));
-                    });
+                    res.on("error", (e) => fail(e));
                     out.on("error", (e) => {
                         try {
                             res.destroy();
@@ -1193,12 +1263,12 @@ function httpGetToFileOnce(
             // Connect-ish timeout: destroy early on dead Cap LAN peers.
             req.setTimeout(connectMs, () => {
                 destroyReq();
-                done(new Error("CWSP_FILES_HTTP_CONNECT_TIMEOUT"));
+                fail(new Error("CWSP_FILES_HTTP_CONNECT_TIMEOUT"));
             });
-            req.on("error", (e) => done(e instanceof Error ? e : new Error(String(e))));
+            req.on("error", (e) => fail(e));
             req.end();
         } catch (e) {
-            done(e instanceof Error ? e : new Error(String(e)));
+            fail(e);
         }
     });
 }

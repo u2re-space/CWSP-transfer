@@ -90,7 +90,7 @@ function sanitizeTransferIdSegment(raw: unknown, fallback: () => string): string
 
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { readFile, stat, copyFile, mkdir, rm, writeFile } from "node:fs/promises";
+import { readFile, stat, copyFile, mkdir, rename, rm, truncate, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -102,6 +102,7 @@ import {
     createFilesProgressTracker,
     decideOfferAfterStage,
     parseFilesOfferPayload,
+    chunkManifestRange,
     planChunkManifestSize,
     planFilesBatches,
     shouldEmitProgress,
@@ -693,6 +694,317 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Resumable Accept: partial batches live in a content-addressed resume
+    // store, so a dropped connection, a hedge leg switch, or a later Accept of
+    // the same bytes continues instead of restarting.
+    // -----------------------------------------------------------------------
+
+    const RESUME_DIR_NAME = ".resume";
+    const RESUME_TTL_MS = 24 * 60 * 60 * 1000;
+    const MAX_DOWNLOAD_ATTEMPTS = 4;
+    const MAX_REPAIR_ROUNDS = 2;
+
+    type BatchLike = {
+        batchId: string;
+        asset: { hash?: string; size?: number };
+        chunkSize?: number;
+        chunkHashes?: string[];
+    };
+
+    function hasManifest(batch: BatchLike): boolean {
+        return (Number(batch.chunkSize) || 0) > 0
+            && Array.isArray(batch.chunkHashes)
+            && batch.chunkHashes.length > 0;
+    }
+
+    async function fileLength(filePath: string): Promise<number> {
+        try {
+            return (await stat(filePath)).size;
+        } catch {
+            return 0;
+        }
+    }
+
+    async function truncateTo(filePath: string, length: number): Promise<void> {
+        try {
+            await truncate(filePath, Math.max(0, length));
+        } catch {
+            /* missing file — nothing to cut */
+        }
+    }
+
+    /**
+     * One streaming pass over a partial batch: whole-blob sha256 plus the
+     * per-chunk verdicts. Chunks that are missing (short file), corrupt, or
+     * beyond the declared manifest come back in `badChunks`.
+     */
+    async function inspectPart(
+        part: string,
+        batch: BatchLike,
+    ): Promise<{ size: number; wholeHash: string; badChunks: number[] }> {
+        const chunkSize = Number(batch.chunkSize) || 0;
+        const hashes = Array.isArray(batch.chunkHashes) ? batch.chunkHashes : [];
+        const manifest = hasManifest(batch);
+        return new Promise((resolve, reject) => {
+            const whole = createHash("sha256");
+            let chunk = manifest ? createHash("sha256") : null;
+            let inChunk = 0;
+            let index = 0;
+            let size = 0;
+            const badChunks: number[] = [];
+            const stream = createReadStream(part);
+            stream.on("data", (data: Buffer | string) => {
+                const buf = typeof data === "string" ? Buffer.from(data) : data;
+                whole.update(buf);
+                size += buf.length;
+                if (!chunk) return;
+                let offset = 0;
+                while (offset < buf.length) {
+                    const take = Math.min(chunkSize - inChunk, buf.length - offset);
+                    chunk.update(buf.subarray(offset, offset + take));
+                    inChunk += take;
+                    offset += take;
+                    if (inChunk === chunkSize) {
+                        if (chunk.digest("hex") !== hashes[index]) badChunks.push(index);
+                        index++;
+                        chunk = createHash("sha256");
+                        inChunk = 0;
+                    }
+                }
+            });
+            stream.on("error", reject);
+            stream.on("end", () => {
+                if (chunk) {
+                    if (inChunk > 0) {
+                        // A trailing partial chunk is only valid as the last one.
+                        if (index !== hashes.length - 1 || chunk.digest("hex") !== hashes[index]) {
+                            badChunks.push(index);
+                        }
+                        index++;
+                    }
+                    // Chunks the file never reached.
+                    for (; index < hashes.length; index++) badChunks.push(index);
+                }
+                resolve({ size, wholeHash: whole.digest("hex"), badChunks });
+            });
+        });
+    }
+
+    /**
+     * Resume paths for a batch. With a usable sha256 the part is
+     * content-addressed (a re-share of the same bytes resumes); otherwise it
+     * is keyed by transfer + batch.
+     */
+    function resumePaths(transferId: string, batch: BatchLike): { part: string; sidecar: string } {
+        const declaredHash = String(batch.asset.hash || "").trim().toLowerCase();
+        const key = sha256Hex(Buffer.from(declaredHash || `${transferId}:${batch.batchId}`));
+        const dir = path.join(landingRoot, RESUME_DIR_NAME);
+        return { part: path.join(dir, `${key}.part`), sidecar: path.join(dir, `${key}.json`) };
+    }
+
+    async function dropResumePart(part: string, sidecar: string): Promise<void> {
+        await rm(part, { force: true }).catch(() => {});
+        await rm(sidecar, { force: true }).catch(() => {});
+    }
+
+    /** Best-effort TTL sweep so abandoned parts cannot fill the disk. */
+    async function gcResumeDir(): Promise<void> {
+        try {
+            const dir = path.join(landingRoot, RESUME_DIR_NAME);
+            const { readdir } = await import("node:fs/promises");
+            const now = Date.now();
+            for (const entry of await readdir(dir)) {
+                const p = path.join(dir, entry);
+                try {
+                    const st = await stat(p);
+                    if (now - st.mtimeMs > RESUME_TTL_MS) await rm(p, { force: true });
+                } catch {
+                    /* raced with another Accept */
+                }
+            }
+        } catch {
+            /* no resume dir yet */
+        }
+    }
+
+    /**
+     * Make the resume part usable for THIS batch: a part from other bytes is
+     * dropped, and with a manifest only the verified chunk prefix is kept.
+     */
+    async function prepareResumePart(
+        part: string,
+        sidecar: string,
+        batch: BatchLike,
+    ): Promise<void> {
+        const declaredHash = String(batch.asset.hash || "").trim().toLowerCase();
+        const declaredSize = Number(batch.asset.size) || 0;
+        let state: { hash?: string; size?: number } | null = null;
+        try {
+            state = JSON.parse(await readFile(sidecar, "utf8")) as { hash?: string; size?: number };
+        } catch {
+            state = null;
+        }
+        const usable = Boolean(state)
+            && String(state?.hash || "") === declaredHash
+            && Number(state?.size) === declaredSize;
+        if (!usable) {
+            await rm(part, { force: true }).catch(() => {});
+        } else if (hasManifest(batch) && (await fileLength(part)) > 0) {
+            const inspection = await inspectPart(part, batch);
+            const firstBad = inspection.badChunks[0];
+            if (firstBad !== undefined) {
+                await truncateTo(part, firstBad * (Number(batch.chunkSize) || 0));
+            }
+        }
+        await mkdir(path.dirname(part), { recursive: true });
+        await writeFile(
+            sidecar,
+            JSON.stringify({
+                hash: declaredHash,
+                size: declaredSize,
+                chunkSize: Number(batch.chunkSize) || 0,
+                updatedAt: Date.now(),
+            }),
+        );
+        await gcResumeDir();
+    }
+
+    /**
+     * Download a batch into its resume part, continuing from what is already
+     * there. A failed attempt (dropped connection, dead candidate, short body)
+     * is retried from the new file length instead of from zero.
+     */
+    async function downloadBatchToPart(
+        batch: BatchLike,
+        candidates: readonly string[],
+        part: string,
+        getBlobFn: (u: string) => Promise<Uint8Array>,
+        onProgress?: (bytesDone: number, totalBytes: number) => void,
+    ): Promise<void> {
+        const declaredSize = Number(batch.asset.size) || 0;
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= MAX_DOWNLOAD_ATTEMPTS; attempt++) {
+            const have = await fileLength(part);
+            if (declaredSize > 0 && have === declaredSize) return;
+            if (declaredSize > 0 && have > declaredSize) await truncateTo(part, 0);
+            try {
+                await streamBlobUrlToFile(
+                    candidates,
+                    part,
+                    getBlobFn,
+                    onProgress,
+                    declaredSize,
+                    { resume: true },
+                );
+                const now = await fileLength(part);
+                if (declaredSize <= 0 || now === declaredSize) return;
+                lastErr = new Error(`CWSP_FILES_SHORT_BODY:${now}/${declaredSize}`);
+            } catch (err) {
+                lastErr = err;
+                const reason = err instanceof Error ? err.message : String(err);
+                // The server's blob is shorter than our part — start over once.
+                if (reason.includes("CWSP_FILES_HTTP_416")) await truncateTo(part, 0);
+            }
+            console.warn(
+                JSON.stringify({
+                    channel: "cwsp-files-hub",
+                    event: "accept-resume-retry",
+                    batchId: batch.batchId,
+                    attempt,
+                    have: await fileLength(part),
+                    error: lastErr instanceof Error ? lastErr.message : String(lastErr),
+                }),
+            );
+        }
+        throw lastErr instanceof Error
+            ? lastErr
+            : new Error(String(lastErr || "CWSP_FILES_DOWNLOAD_FAILED"));
+    }
+
+    /**
+     * Verify the part against the offer; on failure refetch only the chunks
+     * the manifest marks bad/missing. Without a manifest there is nothing to
+     * locate, so the part is dropped and the failure surfaces.
+     */
+    async function verifyOrRepairPart(
+        batch: BatchLike,
+        candidates: readonly string[],
+        part: string,
+        sidecar: string,
+        onProgress?: (bytesDone: number, totalBytes: number) => void,
+    ): Promise<void> {
+        const declaredHash = String(batch.asset.hash || "").trim().toLowerCase();
+        const declaredSize = Number(batch.asset.size) || 0;
+        const verify = (inspection: { size: number; wholeHash: string }): Error | null => {
+            if (declaredSize > 0 && inspection.size !== declaredSize) {
+                return new Error(`CWSP_FILES_SIZE_MISMATCH:${inspection.size}/${declaredSize}`);
+            }
+            if (SHA256_HEX_RE.test(declaredHash) && inspection.wholeHash !== declaredHash) {
+                return new Error("CWSP_FILES_HASH_MISMATCH");
+            }
+            return null;
+        };
+
+        let inspection = await inspectPart(part, batch);
+        let failure = verify(inspection);
+        if (!failure) return;
+        if (!hasManifest(batch)) {
+            await dropResumePart(part, sidecar);
+            throw failure;
+        }
+
+        const chunkSize = Number(batch.chunkSize) || 0;
+        const { httpGetFilesBlobRangeToFile } = await import("./files-blob-store.ts");
+        for (let round = 0; round < MAX_REPAIR_ROUNDS && failure; round++) {
+            // Ascending order: missing chunks are always a suffix, so a refill
+            // never leaves a hole before it.
+            const bad = [...inspection.badChunks].sort((a, b) => a - b);
+            if (bad.length === 0) break;
+            console.warn(
+                JSON.stringify({
+                    channel: "cwsp-files-hub",
+                    event: "accept-chunk-repair",
+                    batchId: batch.batchId,
+                    round,
+                    badChunks: bad.length,
+                    reason: failure.message,
+                }),
+            );
+            for (const index of bad) {
+                const range = chunkManifestRange(declaredSize, chunkSize, index);
+                if (!range) continue;
+                await httpGetFilesBlobRangeToFile(candidates[0] || "", part, {
+                    urls: candidates,
+                    start: range.start,
+                    end: range.end,
+                    onProgress,
+                });
+            }
+            inspection = await inspectPart(part, batch);
+            failure = verify(inspection);
+        }
+        if (failure) {
+            await dropResumePart(part, sidecar);
+            throw failure;
+        }
+    }
+
+    /** Move a verified part into landing (rename, copy fallback across volumes). */
+    async function movePartTo(part: string, dest: string): Promise<void> {
+        try {
+            await rm(dest, { force: true });
+        } catch {
+            /* no previous landing */
+        }
+        try {
+            await rename(part, dest);
+        } catch {
+            await copyFile(part, dest);
+            await rm(part, { force: true }).catch(() => {});
+        }
+    }
+
     /**
      * Stream a blob URL to disk (local files-blob open or HTTP fetch).
      * WHY: acceptIncomingOffer must not Buffer.alloc(GB).
@@ -706,6 +1018,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
         getBlobFn: (u: string) => Promise<Uint8Array>,
         onProgress?: (bytesDone: number, totalBytes: number) => void,
         expectedSize?: number,
+        opts?: { resume?: boolean },
     ): Promise<void> {
         const list = (Array.isArray(urls) ? urls : [urls])
             .map((u) => String(u || "").trim())
@@ -749,6 +1062,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                 onProgress,
                 expectedSize,
                 timeoutMs,
+                resume: opts?.resume,
             });
             return;
         } catch (err) {
@@ -762,6 +1076,11 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                     expectedSize: expectedSize ?? null,
                 }),
             );
+            // WHY: with partial bytes on disk the caller retries with Range —
+            // the heap/adapter fallbacks would restart the whole batch.
+            if (opts?.resume && (await fileLength(dest)) > 0) {
+                throw err;
+            }
         }
 
         // Last resort: insecure-bytes path already hedged; avoid undici getBlob
@@ -1613,6 +1932,9 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                         ? embedded.slice(embedded.indexOf(",") + 1)
                         : embedded;
                     bytes = Buffer.from(raw, "base64");
+                    // INVARIANT: verify before unpack — zip/gzip inflate would
+                    // happily produce garbage (or throw late) from a corrupt batch.
+                    await assertBatchIntegrity(batch.asset, { bytes });
                 } else if (url || (Array.isArray(batch.asset.urls) && batch.asset.urls.length)) {
                     if (!getBlob) {
                         throw new Error("CWSP_FILES_GET_UNAVAILABLE");
@@ -1623,61 +1945,39 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                         String(url || ""),
                         Array.isArray(batch.asset.urls) ? batch.asset.urls : [],
                     );
-                    // WHY: raw HTTP always streams to landing — heap path wrote
-                    // via writeFile after system-tmp hedge; dismiss race deleted
-                    // landingDir → ENOENT on the final apk path after hedge-win.
-                    // Zip/compressed still need a full buffer for inflate.
+                    // WHY: without mid-stream ticks Cap Sending→L-110 freezes for
+                    // the whole GET while the file quietly lands.
+                    const baseDone = acceptBytesDone;
+                    const onBatchProgress = (inBatchDone: number, inBatchTotal: number) => {
+                        if (inBatchTotal > 0 && acceptTotal < baseDone + inBatchTotal) {
+                            acceptTotal = baseDone + inBatchTotal;
+                        }
+                        emitAcceptProgress(baseDone + Math.max(0, inBatchDone), batchIndex);
+                    };
+                    // WHY: one byte path for every kind — download into the resume
+                    // part (resumable, verified), then unpack. Raw moves into
+                    // landing; zip/gzip read the verified part for inflate.
+                    const { part, sidecar } = resumePaths(transferId, batch);
+                    await prepareResumePart(part, sidecar, batch);
+                    await downloadBatchToPart(batch, candidates, part, getBlob, onBatchProgress);
+                    await verifyOrRepairPart(batch, candidates, part, sidecar, onBatchProgress);
+                    const landedSize = await fileLength(part);
+                    if (landedSize > 0 && acceptTotal < baseDone + landedSize) {
+                        acceptTotal = baseDone + landedSize;
+                    }
+                    acceptBytesDone += Math.max(0, landedSize);
+                    emitAcceptProgress(acceptBytesDone, batchIndex, true);
                     if (kind === "raw") {
-                        // WHY: without mid-stream ticks Cap Sending→L-110 freezes
-                        // for the whole GET while the file quietly lands.
-                        const baseDone = acceptBytesDone;
-                        await streamBlobUrlToFile(
-                            candidates,
-                            dest,
-                            getBlob,
-                            (inBatchDone, inBatchTotal) => {
-                                if (inBatchTotal > 0
-                                    && acceptTotal < baseDone + inBatchTotal) {
-                                    acceptTotal = baseDone + inBatchTotal;
-                                }
-                                emitAcceptProgress(baseDone + Math.max(0, inBatchDone), batchIndex);
-                            },
-                            declaredSize,
-                        );
-                        // INVARIANT: verify before the batch counts as landed.
-                        await assertBatchIntegrity(batch.asset, { filePath: dest });
-                        let landedSize = declaredSize;
-                        try {
-                            landedSize = (await stat(dest)).size;
-                        } catch {
-                            /* keep declared */
-                        }
-                        if (landedSize > 0 && acceptTotal < acceptBytesDone + landedSize) {
-                            acceptTotal = acceptBytesDone + landedSize;
-                        }
-                        acceptBytesDone += Math.max(0, landedSize);
-                        emitAcceptProgress(acceptBytesDone, batchIndex, true);
+                        await movePartTo(part, dest);
+                        await rm(sidecar, { force: true }).catch(() => {});
                         batchIndex++;
                         continue;
                     }
-                    // WHY: zip/gzip need bytes in RAM; hedged insecure GET.
-                    try {
-                        const { httpGetFilesBlobBytes } = await import("./files-blob-store.ts");
-                        bytes = await httpGetFilesBlobBytes(candidates[0] || String(url || ""), {
-                            urls: candidates,
-                        });
-                    } catch (err) {
-                        throw err instanceof Error
-                            ? err
-                            : new Error(String(err || "CWSP_FILES_HTTP_UNREACHABLE"));
-                    }
-                    await mkdir(offer.landingDir, { recursive: true });
+                    bytes = new Uint8Array(await readFile(part));
+                    await dropResumePart(part, sidecar);
                 } else {
                     throw new Error("CWSP_FILES_GET_NO_URL");
                 }
-                // INVARIANT: verify before unpack — zip/gzip inflate would happily
-                // produce garbage (or throw late) from a corrupted batch.
-                await assertBatchIntegrity(batch.asset, { bytes: bytes! });
                 if (kind === "zip") {
                     const { unzipSync } = await loadFflatePacker();
                     const unzipped = unzipSync(bytes!);
