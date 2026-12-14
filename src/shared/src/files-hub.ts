@@ -584,6 +584,7 @@ async function offer(
             const kind = String(echo.kind || plan.kind) as FilesBatchKind;
             const ext = String(echo.ext || "bin");
             const name = `${batchId}.${ext}`;
+            const manifest = manifestFromEcho(echo);
 
             // WHY: a failed read-batch must never become a files:offer asset.
             // `!ok`, a missing `hash`, or empty `data` for a non-empty `size`
@@ -619,6 +620,7 @@ async function offer(
                         batchId, index: i, count, kind,
                         asset: { hash, name, mimeType, size, source: "url", url: String(putEcho.url) },
                         files: toLogicalFiles(plan),
+                        ...manifest,
                     });
                     continue;
                 }
@@ -627,6 +629,7 @@ async function offer(
                         batchId, index: i, count, kind,
                         asset: { hash, name, mimeType, size, source: "base64", data },
                         files: toLogicalFiles(plan),
+                        ...manifest,
                     });
                     continue;
                 }
@@ -652,6 +655,7 @@ async function offer(
                 batchId, index: i, count, kind,
                 asset: { hash, name, mimeType, size, source: "base64", data },
                 files: toLogicalFiles(plan),
+                ...manifest,
             });
         } catch (e) {
             if (!firstError) firstError = String((e as Error)?.message || e);
@@ -690,6 +694,20 @@ async function offer(
 
 function toLogicalFiles(plan: FilesPackerBatchPlan): FilesLogicalFile[] {
     return plan.files.map((f) => ({ name: f.name, size: f.size }));
+}
+
+/**
+ * Optional integrity manifest (chunkSize + per-chunk sha256) from the Java
+ * `files:read-batch` echo. A malformed one is dropped by the offer parser.
+ */
+function manifestFromEcho(
+    echo: Record<string, unknown>,
+): { chunkSize?: number; chunkHashes?: string[] } {
+    const chunkSize = Number(echo.chunkSize) || 0;
+    const chunkHashes = Array.isArray(echo.chunkHashes)
+        ? (echo.chunkHashes as unknown[]).map((hash) => String(hash))
+        : [];
+    return chunkSize > 0 && chunkHashes.length > 0 ? { chunkSize, chunkHashes } : {};
 }
 
 function emitFilesError(

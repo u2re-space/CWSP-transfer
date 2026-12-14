@@ -14,6 +14,7 @@ export * from "./files-types.ts";
 export * from "./files-hub-policy.ts";
 export * from "./files-packer.ts";
 export * from "./files-range.ts";
+export * from "./files-manifest.ts";
 export * from "./files-progress.ts";
 export * from "./files.ts";
 export * from "./path-capability.ts";

@@ -1457,6 +1457,9 @@ public final class FilesOutboundOffer {
                 String ext;
                 String mimeType = "application/octet-stream";
                 String hash;
+                // Optional integrity manifest (per-chunk sha256) for this batch.
+                int manifestChunkSize = 0;
+                List<String> manifestChunkHashes = null;
                 JSONObject asset = new JSONObject();
                 uploadProgress.setLabel("Uploading " + (i + 1) + "/" + n);
 
@@ -1475,7 +1478,12 @@ public final class FilesOutboundOffer {
                         int dot = displayName.lastIndexOf('.');
                         if (dot < 0) displayName = displayName + "." + ext;
                     }
-                    hash = FilesBatchMaterializer.sha256HexFile(stagedFile);
+                    // One streaming pass yields the whole hash AND the per-chunk manifest.
+                    FilesBatchMaterializer.BatchDigest digest = FilesBatchMaterializer.digestFile(
+                            stagedFile, FilesBatchMaterializer.planChunkManifestSize(fileSize));
+                    hash = digest.hash;
+                    manifestChunkSize = digest.chunkSize;
+                    manifestChunkHashes = digest.chunkHashes;
                     final UploadProgress upPut = uploadProgress;
                     // WHY: when mirroring, Preparing still shows disk/hash work so the
                     // bar is not a silent stall before "Publishing" (WAN speed).
@@ -1547,6 +1555,10 @@ public final class FilesOutboundOffer {
                     ext = mb.ext;
                     mimeType = mb.mimeType;
                     hash = mb.hash;
+                    FilesBatchMaterializer.BatchDigest digest = FilesBatchMaterializer.digestBytes(
+                            mb.bytes, FilesBatchMaterializer.planChunkManifestSize(mb.bytes.length));
+                    manifestChunkSize = digest.chunkSize;
+                    manifestChunkHashes = digest.chunkHashes;
                     if (displayName.isEmpty() || ".".equals(displayName) || "..".equals(displayName)) {
                         displayName = batchId + "." + mb.ext;
                     } else if (mb.ext != null && !mb.ext.isEmpty()
@@ -1626,6 +1638,12 @@ public final class FilesOutboundOffer {
                 batch.put("kind", kind);
                 batch.put("asset", asset);
                 batch.put("files", logical);
+                if (manifestChunkSize > 0 && manifestChunkHashes != null && !manifestChunkHashes.isEmpty()) {
+                    batch.put("chunkSize", manifestChunkSize);
+                    JSONArray chunkHashes = new JSONArray();
+                    for (String chunkHash : manifestChunkHashes) chunkHashes.put(chunkHash);
+                    batch.put("chunkHashes", chunkHashes);
+                }
                 batches.put(batch);
             }
         } catch (OutOfMemoryError oom) {

@@ -102,6 +102,7 @@ import {
     createFilesProgressTracker,
     decideOfferAfterStage,
     parseFilesOfferPayload,
+    planChunkManifestSize,
     planFilesBatches,
     shouldEmitProgress,
     OFFER_TTL_MS_DEFAULT,
@@ -606,6 +607,58 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
         });
     }
 
+    /** Per-chunk SHA-256 of in-memory batch bytes (integrity manifest). */
+    function sha256Chunks(bytes: Uint8Array, chunkSize: number): string[] {
+        const out: string[] = [];
+        for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+            out.push(sha256Hex(bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length))));
+        }
+        return out;
+    }
+
+    /**
+     * Whole-file SHA-256 plus the per-chunk manifest in ONE streaming pass.
+     * WHY: the staged file is already read once for the whole hash; chunk
+     * digests must not cost a second multi-GB read.
+     */
+    async function sha256HexFileWithChunks(
+        filePath: string,
+        chunkSize: number | null,
+    ): Promise<{ hash: string; chunkHashes?: string[] }> {
+        return new Promise((resolve, reject) => {
+            const whole = createHash("sha256");
+            let chunk = chunkSize ? createHash("sha256") : null;
+            let inChunk = 0;
+            const chunkHashes: string[] = [];
+            const stream = createReadStream(filePath);
+            stream.on("data", (data: Buffer | string) => {
+                const buf = typeof data === "string" ? Buffer.from(data) : data;
+                whole.update(buf);
+                if (!chunk || !chunkSize) return;
+                let offset = 0;
+                while (offset < buf.length) {
+                    const take = Math.min(chunkSize - inChunk, buf.length - offset);
+                    chunk.update(buf.subarray(offset, offset + take));
+                    inChunk += take;
+                    offset += take;
+                    if (inChunk === chunkSize) {
+                        chunkHashes.push(chunk.digest("hex"));
+                        chunk = createHash("sha256");
+                        inChunk = 0;
+                    }
+                }
+            });
+            stream.on("error", reject);
+            stream.on("end", () => {
+                if (chunk && inChunk > 0) chunkHashes.push(chunk.digest("hex"));
+                resolve({
+                    hash: whole.digest("hex"),
+                    chunkHashes: chunkSize ? chunkHashes : undefined,
+                });
+            });
+        });
+    }
+
     /** Only full sha256 hex is verifiable; truncated/legacy hashes are not. */
     const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
@@ -837,12 +890,30 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
             ext: string;
             mimeType: string;
         },
-    ): Promise<{ asset: FilesOfferPayload["batches"][number]["asset"]; error?: string }> {
-        const hash = materialized.bytes
-            ? sha256Hex(materialized.bytes)
-            : materialized.filePath
-              ? await sha256HexFile(materialized.filePath)
-              : "";
+    ): Promise<{
+        asset: FilesOfferPayload["batches"][number]["asset"];
+        error?: string;
+        chunkSize?: number;
+        chunkHashes?: string[];
+    }> {
+        const size = materialized.size;
+        // Integrity manifest: per-chunk sha256 so the receiver can verify chunk
+        // by chunk and refetch only what is corrupt. Small batches skip it.
+        const chunkSize = planChunkManifestSize(size);
+        let hash = "";
+        let chunkHashes: string[] | undefined;
+        if (materialized.bytes) {
+            hash = sha256Hex(materialized.bytes);
+            if (chunkSize) chunkHashes = sha256Chunks(materialized.bytes, chunkSize);
+        } else if (materialized.filePath) {
+            const digest = await sha256HexFileWithChunks(materialized.filePath, chunkSize);
+            hash = digest.hash;
+            chunkHashes = digest.chunkHashes;
+        }
+        const withManifest = <T extends object>(
+            result: T,
+        ): T & { chunkSize?: number; chunkHashes?: string[] } =>
+            chunkSize && chunkHashes ? { ...result, chunkSize, chunkHashes } : result;
         const idxMatch = /-(\d+)$/.exec(batchId);
         const planIdx = idxMatch ? Number(idxMatch[1]) : -1;
         const planFiles =
@@ -857,7 +928,6 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
         } else {
             name = `${batchId}.${materialized.ext}`;
         }
-        const size = materialized.size;
         if (putBlob) {
             try {
                 const result = await putBlob({
@@ -871,7 +941,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                     mimeType: materialized.mimeType,
                 });
                 if (result?.url) {
-                    return {
+                    return withManifest({
                         asset: {
                             hash,
                             name,
@@ -883,14 +953,14 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                                 ? { urls: result.urls }
                                 : {}),
                         },
-                    };
+                    });
                 }
             } catch {
                 /* fall through to embed-or-error below */
             }
         }
         if (!materialized.bytes) {
-            return {
+            return withManifest({
                 asset: {
                     hash,
                     name,
@@ -899,14 +969,14 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                     source: "url",
                 },
                 error: "CWSP_FILES_PUT_BLOB_UNAVAILABLE",
-            };
+            });
         }
         // WHY: Cap↔Cap and Cap receive from desk need bytes on the wire before
         // W2 blob HTTP exists. Cap WS embed cap is 4MiB; keep Neutralino aligned.
         const WS_EMBED_MAX = 4 * 1024 * 1024;
         if (size <= SMALL_FILE_MAX || (size <= WS_EMBED_MAX && !putBlob)) {
             const data = Buffer.from(materialized.bytes).toString("base64");
-            return {
+            return withManifest({
                 asset: {
                     hash,
                     name,
@@ -915,11 +985,11 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                     source: "base64",
                     data,
                 },
-            };
+            });
         }
         if (size <= WS_EMBED_MAX) {
             const data = Buffer.from(materialized.bytes).toString("base64");
-            return {
+            return withManifest({
                 asset: {
                     hash,
                     name,
@@ -928,9 +998,9 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                     source: "base64",
                     data,
                 },
-            };
+            });
         }
-        return {
+        return withManifest({
             asset: {
                 hash,
                 name,
@@ -939,7 +1009,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
                 source: "base64",
             },
             error: "CWSP_FILES_PUT_BLOB_UNAVAILABLE",
-        };
+        });
     }
 
     /**
@@ -958,10 +1028,22 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
             const plan = session.batchPlan[i];
             const batchId = `${session.transferId}-${i}`;
             const materialized = await materializeOne(session, plan);
-            const { asset, error } = await publishOrEmbed(session, batchId, materialized);
+            const { asset, error, chunkSize, chunkHashes } = await publishOrEmbed(
+                session,
+                batchId,
+                materialized,
+            );
             if (error && !firstError) firstError = error;
             const files: FilesLogicalFile[] = plan.files.map((f) => ({ name: f.name, size: f.size }));
-            batches.push({ batchId, index: i, count, kind: materialized.kind, asset, files });
+            batches.push({
+                batchId,
+                index: i,
+                count,
+                kind: materialized.kind,
+                asset,
+                files,
+                ...(chunkSize && chunkHashes ? { chunkSize, chunkHashes } : {}),
+            });
         }
         const totalBytes = session.files.reduce((a, f) => a + f.size, 0);
         const payload: FilesOfferPayload = {

@@ -30,6 +30,8 @@ public class FilesBatchMaterializerTest {
         checkCompressDowngradeToRaw();
         checkIngressJsonShape();
         checkPutBlobStub();
+        checkChunkManifestPlan();
+        checkDigestBytesAndFile();
 
         if (failures > 0) {
             System.err.println("FilesBatchMaterializerTest FAILED: " + failures + " assertion(s)");
@@ -122,6 +124,77 @@ public class FilesBatchMaterializerTest {
                 FilesBatchMaterializer.putBlobStub("T-1", "T-1-0");
         if (r.ok) fail("putblob-stub: expected ok=false");
         assertEqual("error", "CWSP_FILES_PUT_BLOB_UNAVAILABLE", r.error, "putblob-stub-error");
+    }
+
+    /** Mirrors cwsp-shared planChunkManifestSize (TS contract). */
+    static void checkChunkManifestPlan() {
+        long MiB = 1024L * 1024L;
+        assertEqual("plan-small", 0, FilesBatchMaterializer.planChunkManifestSize(MiB), "plan-small");
+        assertEqual("plan-20MiB", (int) MiB, FilesBatchMaterializer.planChunkManifestSize(20 * MiB), "plan-20MiB");
+        assertEqual("plan-1GiB", (int) (4 * MiB), FilesBatchMaterializer.planChunkManifestSize(1024 * MiB), "plan-1GiB");
+        assertEqual("plan-8GiB", (int) (32 * MiB), FilesBatchMaterializer.planChunkManifestSize(8192 * MiB), "plan-8GiB");
+        assertEqual("plan-huge", 0, FilesBatchMaterializer.planChunkManifestSize(65536 * MiB), "plan-huge");
+    }
+
+    /**
+     * Whole + per-chunk digests must match an independent MessageDigest, for
+     * bytes and for a streamed file (chunk boundaries across read buffers).
+     */
+    static void checkDigestBytesAndFile() throws Exception {
+        byte[] payload = new byte[10];
+        for (int i = 0; i < payload.length; i++) payload[i] = (byte) i;
+
+        FilesBatchMaterializer.BatchDigest bytesDigest =
+                FilesBatchMaterializer.digestBytes(payload, 4);
+        assertEqual("whole", sha256Hex(payload, 0, payload.length), bytesDigest.hash, "digest-bytes-whole");
+        assertEqual("chunkSize", 4, bytesDigest.chunkSize, "digest-bytes-chunkSize");
+        if (bytesDigest.chunkHashes == null || bytesDigest.chunkHashes.size() != 3) {
+            fail("digest-bytes-chunks: expected 3, got " + bytesDigest.chunkHashes);
+        } else {
+            assertEqual("chunk0", sha256Hex(payload, 0, 4), bytesDigest.chunkHashes.get(0), "digest-bytes-chunk0");
+            assertEqual("chunk1", sha256Hex(payload, 4, 4), bytesDigest.chunkHashes.get(1), "digest-bytes-chunk1");
+            assertEqual("chunk2", sha256Hex(payload, 8, 2), bytesDigest.chunkHashes.get(2), "digest-bytes-chunk2");
+        }
+
+        // No manifest when chunkSize <= 0.
+        FilesBatchMaterializer.BatchDigest plain = FilesBatchMaterializer.digestBytes(payload, 0);
+        assertEqual("plain-chunkSize", 0, plain.chunkSize, "digest-plain-chunkSize");
+        if (plain.chunkHashes != null) fail("digest-plain: expected no chunk hashes");
+
+        // Streamed file digest must equal the in-memory digest.
+        File dir = Files.createTempDirectory("cwsp-digest-").toFile();
+        File f = new File(dir, "data.bin");
+        writeFile(f, payload);
+        FilesBatchMaterializer.BatchDigest fileDigest = FilesBatchMaterializer.digestFile(f, 4);
+        assertEqual("file-whole", bytesDigest.hash, fileDigest.hash, "digest-file-whole");
+        assertEqual("file-chunks", String.valueOf(bytesDigest.chunkHashes),
+                String.valueOf(fileDigest.chunkHashes), "digest-file-chunks");
+        // Existing single-pass helper must agree with the new whole hash.
+        assertEqual("legacy", fileDigest.hash, FilesBatchMaterializer.sha256HexFile(f), "digest-file-legacy");
+
+        // A chunk boundary that spans several 64 KiB reads.
+        byte[] big = new byte[200 * 1024];
+        new java.util.Random(0x5EED).nextBytes(big);
+        File bigFile = new File(dir, "big.bin");
+        writeFile(bigFile, big);
+        FilesBatchMaterializer.BatchDigest bigDigest = FilesBatchMaterializer.digestFile(bigFile, 70 * 1024);
+        if (bigDigest.chunkHashes == null || bigDigest.chunkHashes.size() != 3) {
+            fail("digest-big-chunks: expected 3, got "
+                    + (bigDigest.chunkHashes == null ? "null" : bigDigest.chunkHashes.size()));
+        } else {
+            assertEqual("big-chunk0", sha256Hex(big, 0, 70 * 1024), bigDigest.chunkHashes.get(0), "digest-big-chunk0");
+            assertEqual("big-chunk1", sha256Hex(big, 70 * 1024, 70 * 1024), bigDigest.chunkHashes.get(1), "digest-big-chunk1");
+            assertEqual("big-chunk2", sha256Hex(big, 140 * 1024, 60 * 1024), bigDigest.chunkHashes.get(2), "digest-big-chunk2");
+        }
+        deleteRecursively(dir);
+    }
+
+    static String sha256Hex(byte[] bytes, int offset, int length) throws Exception {
+        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+        md.update(bytes, offset, length);
+        StringBuilder sb = new StringBuilder();
+        for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
+        return sb.toString();
     }
 
     // ------------------------------------------------------------------

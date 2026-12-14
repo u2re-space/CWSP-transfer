@@ -31,6 +31,15 @@ export interface FilesBatchDescriptor {
     kind: FilesBatchKind;
     asset: DataAssetEnvelope;
     files: FilesLogicalFile[];
+    /**
+     * Optional integrity manifest: fixed `chunkSize` bytes per chunk (the last
+     * one may be shorter) and the sender's sha256 hex of each chunk, in order.
+     * Receivers verify chunk by chunk and can refetch only what is missing or
+     * corrupt. INVARIANT: both fields are present together and
+     * `chunkHashes.length === Math.ceil(asset.size / chunkSize)`.
+     */
+    chunkSize?: number;
+    chunkHashes?: string[];
 }
 
 // Offer payload sent by the sender. `expiresAt` bounds how long the receiver

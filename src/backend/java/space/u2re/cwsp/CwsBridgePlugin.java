@@ -1520,6 +1520,19 @@ public class CwsBridgePlugin extends Plugin {
      * a bare filename (no separators, no {@code ..}) so a malicious WebView
      * call cannot make the materializer read outside the stage dir.</p>
      */
+    /** Optional integrity manifest on a read-batch echo (chunkSize + chunkHashes). */
+    private static void putChunkManifest(JSObject echo, FilesBatchMaterializer.BatchDigest digest)
+            throws Exception {
+        if (echo == null || digest == null || digest.chunkSize <= 0
+                || digest.chunkHashes == null || digest.chunkHashes.isEmpty()) {
+            return;
+        }
+        echo.put("chunkSize", digest.chunkSize);
+        org.json.JSONArray hashes = new org.json.JSONArray();
+        for (String chunkHash : digest.chunkHashes) hashes.put(chunkHash);
+        echo.put("chunkHashes", hashes);
+    }
+
     private JSObject filesReadBatch(JSObject payload) {
         JSObject r = baseResult(true, "files:read-batch");
         JSObject echo = new JSObject();
@@ -1581,7 +1594,9 @@ public class CwsBridgePlugin extends Plugin {
             if ("raw".equals(kind) && names.size() == 1) {
                 File staged = new File(stageDir, names.get(0));
                 if (staged.isFile() && staged.length() > omitDataAbove) {
-                    String hash = FilesBatchMaterializer.sha256HexFile(staged);
+                    // One streaming pass: whole hash + per-chunk manifest.
+                    FilesBatchMaterializer.BatchDigest digest = FilesBatchMaterializer.digestFile(
+                            staged, FilesBatchMaterializer.planChunkManifestSize(staged.length()));
                     String ext = FilesBatchMaterializer.fileExt(names.get(0), "bin");
                     echo.put("batchId", batchId);
                     echo.put("ok", true);
@@ -1589,7 +1604,8 @@ public class CwsBridgePlugin extends Plugin {
                     echo.put("ext", ext);
                     echo.put("mimeType", "application/octet-stream");
                     echo.put("size", staged.length());
-                    echo.put("hash", hash);
+                    echo.put("hash", digest.hash);
+                    putChunkManifest(echo, digest);
                     echo.put("data", "");
                     echo.put("omitData", true);
                     r.put("echo", echo);
@@ -1607,6 +1623,8 @@ public class CwsBridgePlugin extends Plugin {
             echo.put("mimeType", mb.mimeType);
             echo.put("size", mb.bytes.length);
             echo.put("hash", mb.hash);
+            putChunkManifest(echo, FilesBatchMaterializer.digestBytes(
+                    mb.bytes, FilesBatchMaterializer.planChunkManifestSize(mb.bytes.length)));
             if (mb.bytes.length <= omitDataAbove) {
                 echo.put("data", android.util.Base64.encodeToString(
                         mb.bytes, android.util.Base64.NO_WRAP));

@@ -192,6 +192,61 @@ test("confirmOffer emits files:offer packet", async () => {
     await rm(root, { recursive: true, force: true });
 });
 
+test("offer carries a per-chunk integrity manifest for a large raw batch", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
+    const src = join(root, "big.bin");
+    // ≥ RAW_FILE_MIN (8 MiB + 1) → a single raw batch; the manifest must
+    // describe the batch bytes (here: the file itself).
+    const payload = randomBytes(9 * 1024 * 1024);
+    await writeFile(src, payload);
+    const sent: unknown[] = [];
+    const hub = createFilesHub({
+        stageRoot: join(root, "stage"),
+        senderId: "L-110",
+        sendPacket: async (p) => {
+            sent.push(p);
+        },
+        putBlob: async () => ({ url: "https://127.0.0.1:8434/files/blob/t/b?token=x" }),
+    });
+    const session = await hub.ingressLocalPaths({
+        source: "picker",
+        paths: [src],
+        defaultDestinations: ["L-192.168.0.110"],
+        openForShare: "auto",
+    });
+    const packet = sent[0] as {
+        payload: {
+            batches: {
+                kind: string;
+                asset: { hash: string; size: number };
+                chunkSize?: number;
+                chunkHashes?: string[];
+            }[];
+        };
+    };
+    const batch = packet.payload.batches[0];
+    assert.equal(batch.kind, "raw");
+    assert.equal(batch.chunkSize, 1024 * 1024);
+    assert.equal(batch.chunkHashes?.length, 9);
+    assert.equal(
+        batch.asset.hash,
+        createHash("sha256").update(payload).digest("hex"),
+    );
+    for (let i = 0; i < 9; i++) {
+        const slice = payload.subarray(
+            i * 1024 * 1024,
+            Math.min((i + 1) * 1024 * 1024, payload.length),
+        );
+        assert.equal(
+            batch.chunkHashes?.[i],
+            createHash("sha256").update(slice).digest("hex"),
+            `chunk ${i} hash`,
+        );
+    }
+    await hub.cancel(session.transferId);
+    await rm(root, { recursive: true, force: true });
+});
+
 test("ingressLocalPaths auto-offer emits files:offer when sendPacket wired", async () => {
     const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
     const src = join(root, "a.txt");

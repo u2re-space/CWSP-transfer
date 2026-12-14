@@ -23,6 +23,13 @@ export const COMPRESS_TRY_MIN = 12 * 1024 * 1024 + 1;
 export const COMPRESS_TRY_MAX = 64 * 1024 * 1024;
 export const COMPRESS_WORTHWHILE = 0.1;
 export const CHUNK_MAX = 16 * 1024 * 1024;
+
+// Integrity manifest chunking (see FilesBatchDescriptor.chunkSize). INVARIANT:
+// a batch never carries more than CHUNK_MANIFEST_MAX_CHUNKS hashes, and a
+// chunk is never smaller than CHUNK_MANIFEST_MIN_SIZE.
+export const CHUNK_MANIFEST_MAX_CHUNKS = 256;
+export const CHUNK_MANIFEST_MIN_SIZE = 1024 * 1024;
+export const CHUNK_MANIFEST_MAX_SIZE = 64 * 1024 * 1024;
 export const PROGRESS_EMIT_MAX_HZ = 4;
 export const OFFER_TTL_MS_DEFAULT = 15 * 60 * 1000;
 

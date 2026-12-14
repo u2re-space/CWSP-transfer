@@ -9,6 +9,7 @@
  */
 
 import { createCwspPacket } from "./packet.ts";
+import { normalizeChunkManifest } from "./files-manifest.ts";
 import { normalizeDataAssetEnvelope } from "./validation.ts";
 import {
     CHUNK_MAX,
@@ -116,7 +117,7 @@ function normalizeBatchDescriptor(value: unknown): FilesBatchDescriptor | undefi
         }
         files.push(file);
     }
-    return {
+    const batch: FilesBatchDescriptor = {
         batchId: value.batchId,
         index: value.index,
         count: value.count,
@@ -124,6 +125,16 @@ function normalizeBatchDescriptor(value: unknown): FilesBatchDescriptor | undefi
         asset,
         files,
     };
+    // INVARIANT: a malformed manifest is dropped, never a reason to reject the
+    // offer — the whole-blob hash still guards the batch.
+    if (value.chunkSize !== undefined || value.chunkHashes !== undefined) {
+        const manifest = normalizeChunkManifest(value.chunkSize, value.chunkHashes, asset.size);
+        if (manifest) {
+            batch.chunkSize = manifest.chunkSize;
+            batch.chunkHashes = manifest.chunkHashes;
+        }
+    }
+    return batch;
 }
 
 function normalizeStringList(value: unknown): string[] | undefined {

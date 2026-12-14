@@ -28,6 +28,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.GZIPOutputStream;
 import java.util.zip.ZipEntry;
@@ -45,6 +46,106 @@ public final class FilesBatchMaterializer {
      * stream via FilesBlobStore.putFile instead (Android heap / allocation limit).
      */
     public static final long HEAP_SAFE_MAX = 4L * 1024L * 1024L;
+
+    /** Mirrors cwsp-shared CHUNK_MANIFEST_* (integrity manifest chunking). */
+    public static final int CHUNK_MANIFEST_MAX_CHUNKS = 256;
+    public static final long CHUNK_MANIFEST_MIN_SIZE = 1024L * 1024L;
+    public static final long CHUNK_MANIFEST_MAX_SIZE = 64L * 1024L * 1024L;
+
+    /** Whole-batch SHA-256 plus the optional per-chunk integrity manifest. */
+    public static final class BatchDigest {
+        /** SHA-256 hex of the whole batch. */
+        public final String hash;
+        /** Bytes per chunk; 0 when no manifest applies. */
+        public final int chunkSize;
+        /** SHA-256 hex per chunk in order, or null when no manifest applies. */
+        public final List<String> chunkHashes;
+
+        public BatchDigest(String hash, int chunkSize, List<String> chunkHashes) {
+            this.hash = hash;
+            this.chunkSize = chunkSize;
+            this.chunkHashes = chunkHashes;
+        }
+    }
+
+    /**
+     * Manifest chunk size for a batch, or 0 when no manifest applies.
+     * Mirrors cwsp-shared {@code planChunkManifestSize()}:
+     * INVARIANT never more than {@link #CHUNK_MANIFEST_MAX_CHUNKS} chunks.
+     */
+    public static int planChunkManifestSize(long batchSize) {
+        if (batchSize <= CHUNK_MANIFEST_MIN_SIZE) return 0;
+        long perChunk = (batchSize + CHUNK_MANIFEST_MAX_CHUNKS - 1L) / CHUNK_MANIFEST_MAX_CHUNKS;
+        long rounded = ((perChunk + CHUNK_MANIFEST_MIN_SIZE - 1L) / CHUNK_MANIFEST_MIN_SIZE)
+                * CHUNK_MANIFEST_MIN_SIZE;
+        return rounded > CHUNK_MANIFEST_MAX_SIZE ? 0 : (int) rounded;
+    }
+
+    /** Whole + per-chunk SHA-256 of in-memory batch bytes. */
+    public static BatchDigest digestBytes(byte[] bytes, int chunkSize) throws IOException {
+        if (bytes == null) throw new IOException("CWSP_FILES_HASH_MISS");
+        try {
+            MessageDigest whole = MessageDigest.getInstance("SHA-256");
+            whole.update(bytes);
+            List<String> chunks = null;
+            if (chunkSize > 0) {
+                chunks = new ArrayList<>();
+                for (int offset = 0; offset < bytes.length; offset += chunkSize) {
+                    int end = Math.min(offset + chunkSize, bytes.length);
+                    MessageDigest chunk = MessageDigest.getInstance("SHA-256");
+                    chunk.update(bytes, offset, end - offset);
+                    chunks.add(toHex(chunk.digest()));
+                }
+            }
+            return new BatchDigest(toHex(whole.digest()), chunkSize > 0 ? chunkSize : 0, chunks);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException("CWSP_FILES_HASH_ALG", e);
+        }
+    }
+
+    /**
+     * Whole + per-chunk SHA-256 of a file on disk in ONE streaming pass
+     * (constant memory). WHY: a multi-GB staged file must not be read twice.
+     */
+    public static BatchDigest digestFile(File f, int chunkSize) throws IOException {
+        if (f == null || !f.isFile()) throw new IOException("CWSP_FILES_HASH_MISS");
+        try {
+            MessageDigest whole = MessageDigest.getInstance("SHA-256");
+            MessageDigest chunk = chunkSize > 0 ? MessageDigest.getInstance("SHA-256") : null;
+            List<String> chunks = chunkSize > 0 ? new ArrayList<>() : null;
+            long inChunk = 0L;
+            try (FileInputStream in = new FileInputStream(f)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    whole.update(buf, 0, n);
+                    if (chunk == null) continue;
+                    int offset = 0;
+                    while (offset < n) {
+                        int take = (int) Math.min((long) chunkSize - inChunk, (long) (n - offset));
+                        chunk.update(buf, offset, take);
+                        inChunk += take;
+                        offset += take;
+                        if (inChunk == chunkSize) {
+                            chunks.add(toHex(chunk.digest()));
+                            chunk = MessageDigest.getInstance("SHA-256");
+                            inChunk = 0L;
+                        }
+                    }
+                }
+            }
+            if (chunk != null && inChunk > 0L) chunks.add(toHex(chunk.digest()));
+            return new BatchDigest(toHex(whole.digest()), chunkSize > 0 ? chunkSize : 0, chunks);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException("CWSP_FILES_HASH_ALG", e);
+        }
+    }
+
+    private static String toHex(byte[] digest) {
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
+        return sb.toString();
+    }
 
     /** Result of materializing one batch. */
     public static final class MaterializedBatch {
