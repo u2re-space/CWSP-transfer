@@ -82,6 +82,25 @@ function statusToHttp(status: "ok" | "missing" | "expired" | "unauthorized"): nu
     }
 }
 
+/**
+ * Parse `Content-Range: bytes <start>-<end>/<total>` (resumable PUT leg).
+ * `total` may be `*`. Anything else → null (the PUT is a plain full upload).
+ */
+function parseContentRange(
+    header: string | undefined,
+): { start: number; end?: number; total?: number } | null {
+    if (!header) return null;
+    const match = /^bytes\s+(\d+)-(\d*)\/(\d+|\*)$/i.exec(header.trim());
+    if (!match) return null;
+    const start = Number(match[1]);
+    if (!Number.isSafeInteger(start) || start < 0) return null;
+    const end = match[2] ? Number(match[2]) : undefined;
+    const total = match[3] === "*" ? undefined : Number(match[3]);
+    if (end !== undefined && (!Number.isSafeInteger(end) || end < start)) return null;
+    if (total !== undefined && !Number.isSafeInteger(total)) return null;
+    return { start, end, total };
+}
+
 /** Discard an unconsumed body so the response can still flush on the socket. */
 function drainBody(body: unknown): void {
     const stream = body as { resume?: () => void } | undefined;
@@ -150,6 +169,43 @@ export const registerFilesHttpRouter = async (
             return reply.code(400).send({ ok: false, error: "stream-body-required" });
         }
 
+        // Resumable leg: Content-Range appends at an offset in the upload part.
+        const contentRange = parseContentRange(headerValue(request, "content-range"));
+        if (contentRange) {
+            try {
+                const result = await store.appendStream({
+                    transferId,
+                    batchId,
+                    source: body,
+                    offset: contentRange.start,
+                    total: contentRange.total,
+                    token: providedToken,
+                    maxBytes: filesPutBodyLimit
+                });
+                return reply.code(result.complete ? 200 : 202).send({
+                    ok: true,
+                    token: result.token,
+                    size: result.size,
+                    offset: result.offset,
+                    complete: result.complete
+                });
+            } catch (err) {
+                drainBody(body);
+                const message = err instanceof Error ? err.message : String(err);
+                if (message.startsWith("CWSP_FILES_BLOB_OFFSET_MISMATCH")) {
+                    const offset = await store.uploadOffset(transferId, batchId);
+                    return reply
+                        .code(409)
+                        .header("upload-offset", String(offset))
+                        .send({ ok: false, error: "offset-mismatch", offset });
+                }
+                const tooLarge = message === "CWSP_FILES_BLOB_TOO_LARGE";
+                return reply
+                    .code(tooLarge ? 413 : 500)
+                    .send({ ok: false, error: tooLarge ? "blob-too-large" : "upload-failed" });
+            }
+        }
+
         try {
             const result = await store.putStream({
                 transferId,
@@ -170,6 +226,23 @@ export const registerFilesHttpRouter = async (
                 .code(tooLarge ? 413 : 500)
                 .send({ ok: false, error: tooLarge ? "blob-too-large" : "upload-failed" });
         }
+    });
+
+    // GET upload-offset: how many bytes of a resumable upload already landed.
+    // SECURITY: same credential as PUT — offsets are only for uploaders.
+    app.get(`${routePath}/upload-offset`, async (request, reply: FastifyReply) => {
+        const { transferId, batchId } = request.params as { transferId: string; batchId: string };
+        const authorized = store.authorizePut({
+            transferId,
+            batchId,
+            token: resolveToken(request),
+            uploadSecret: resolveUploadSecret(request)
+        });
+        if (!authorized) {
+            return reply.code(401).send({ ok: false, error: "unauthorized-upload" });
+        }
+        const offset = await store.uploadOffset(transferId, batchId);
+        return reply.code(200).send({ ok: true, offset });
     });
 
     // GET: stream the blob bytes back to the caller, honouring a single

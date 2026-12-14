@@ -72,6 +72,30 @@ export interface FilesBlobPutStreamInput {
 }
 
 /**
+ * Resumable upload leg: append {@code source} at {@code offset} in the
+ * upload part. The part survives a dropped connection; the blob is finalized
+ * (renamed into place) only once the declared {@code total} is reached.
+ */
+export interface FilesBlobAppendInput {
+    transferId: string;
+    batchId: string;
+    source: Readable;
+    /** Where this body starts in the blob; must equal the current part length. */
+    offset: number;
+    /** Declared total size; the upload completes when the part reaches it. */
+    total?: number;
+    token?: string;
+    expiresAt?: number;
+    maxBytes?: number;
+}
+
+export interface FilesBlobAppendResult extends FilesBlobPutResult {
+    /** Bytes now in the upload part (or the blob once complete). */
+    offset: number;
+    complete: boolean;
+}
+
+/**
  * Outcome of a gated `get`. WHY: the HTTP layer must distinguish a bad token
  * (401) from a missing blob (404) and an expired-but-valid token (410). The
  * plain `get()` contract collapses all three to `null`, so `getWithStatus`
@@ -95,6 +119,9 @@ export interface FilesBlobOpenResult {
 export interface FilesBlobStore {
     put(input: FilesBlobPutInput): Promise<FilesBlobPutResult>;
     putStream(input: FilesBlobPutStreamInput): Promise<FilesBlobPutResult>;
+    /** Bytes already received for an in-flight upload (0 when none). */
+    uploadOffset(transferId: string, batchId: string): Promise<number>;
+    appendStream(input: FilesBlobAppendInput): Promise<FilesBlobAppendResult>;
     get(input: FilesBlobGetInput): Promise<Buffer | null>;
     getWithStatus(input: FilesBlobGetInput): Promise<FilesBlobGetResult>;
     /** Same token/expiry gates as `getWithStatus`, without reading the bytes. */
@@ -224,6 +251,10 @@ function blobPath(rootDir: string, transferId: string, batchId: string): string 
     const tHash = createHash("sha256").update(transferId).digest("hex").slice(0, 24);
     const bHash = createHash("sha256").update(batchId).digest("hex").slice(0, 24);
     return join(rootDir, tHash, `${bHash}.blob`);
+}
+
+function uploadPath(rootDir: string, transferId: string, batchId: string): string {
+    return `${blobPath(rootDir, transferId, batchId)}.upload`;
 }
 
 function metaPath(rootDir: string, transferId: string, batchId: string): string {
@@ -373,6 +404,73 @@ export function createFilesBlobStore(options?: FilesBlobStoreOptions): FilesBlob
             return { token, size, path: filePath };
         },
 
+        async uploadOffset(transferId: string, batchId: string): Promise<number> {
+            if (!transferId || !batchId) return 0;
+            try {
+                const st = await stat(uploadPath(rootDir, transferId, batchId));
+                return st.isFile() ? st.size : 0;
+            } catch {
+                return 0;
+            }
+        },
+
+        async appendStream(input: FilesBlobAppendInput): Promise<FilesBlobAppendResult> {
+            const {
+                transferId,
+                batchId,
+                source,
+                offset,
+                total,
+                token: providedToken,
+                expiresAt: providedExpiresAt,
+                maxBytes,
+            } = input;
+            const { token, expiresAt } = resolvePutIdentity(
+                transferId, batchId, providedToken, providedExpiresAt,
+            );
+            const filePath = blobPath(rootDir, transferId, batchId);
+            const partPath = uploadPath(rootDir, transferId, batchId);
+            await ensureDir(filePath);
+            const have = await this.uploadOffset(transferId, batchId);
+            if (offset !== have) {
+                throw new Error(`CWSP_FILES_BLOB_OFFSET_MISMATCH:${have}`);
+            }
+            if (offset === 0) await rm(partPath, { force: true });
+            const limit = Number(maxBytes) > 0 ? Number(maxBytes) : 0;
+            let size = have;
+            let overflow = false;
+            const counter = new Transform({
+                transform(chunk: Buffer, _encoding, done) {
+                    size += chunk.length;
+                    if (limit > 0 && size > limit) {
+                        // Drain the rest without writing — see putStream.
+                        overflow = true;
+                        done();
+                        return;
+                    }
+                    done(null, chunk);
+                },
+            });
+            // WHY: no cleanup on failure — what landed is the resume point.
+            await pipeline(source, counter, createWriteStream(partPath, { flags: "a" }));
+            if (overflow) {
+                await rm(partPath, { force: true }).catch(() => {});
+                throw new Error("CWSP_FILES_BLOB_TOO_LARGE");
+            }
+            const complete = total == null || size >= total;
+            if (!complete) {
+                return { token, size, path: partPath, offset: size, complete: false };
+            }
+            await rename(partPath, filePath);
+            await writeMeta(metaPath(rootDir, transferId, batchId), {
+                transferId,
+                batchId,
+                expiresAt,
+                size,
+            });
+            return { token, size, path: filePath, offset: size, complete: true };
+        },
+
         async get(input: FilesBlobGetInput): Promise<Buffer | null> {
             // WHY: delegate to `getWithStatus` so the discriminated-status path
             // is the single source of truth; `get` keeps its null-collapsing
@@ -451,8 +549,9 @@ export function createFilesBlobStore(options?: FilesBlobStoreOptions): FilesBlob
                 try {
                     const dir = join(filePath, "..");
                     const prefix = `${basename(filePath)}.part-`;
+                    const uploadName = `${basename(filePath)}.upload`;
                     for (const entry of await readdir(dir)) {
-                        if (entry.startsWith(prefix)) {
+                        if (entry.startsWith(prefix) || entry === uploadName) {
                             await rm(join(dir, entry), { force: true });
                         }
                     }

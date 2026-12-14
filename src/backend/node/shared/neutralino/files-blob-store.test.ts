@@ -9,7 +9,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,6 +18,7 @@ import {
     FILES_BLOB_HEDGE_MS_LAN,
     FILES_BLOB_HEDGE_MS_WAN,
     httpGetFilesBlobBytes,
+    mirrorFilesBlobToGateway,
     httpGetFilesBlobToFileHedged,
     orderFilesBlobFetchUrls,
     partitionBlobFetchUrls,
@@ -226,5 +228,118 @@ test("httpGetFilesBlobBytes hedges when primary is peer-only but urls include ga
     } finally {
         await new Promise<void>((resolve) => peerSrv.close(() => resolve()));
         await new Promise<void>((resolve) => gwSrv.close(() => resolve()));
+    }
+});
+
+test("gateway mirror resumes a dropped upload leg with Content-Range", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-blob-mirror-"));
+    const filePath = join(root, "blob.bin");
+    const body = randomBytes(3 * 1024 * 1024);
+    await writeFile(filePath, body);
+
+    const landed: Buffer[] = [];
+    let landedLen = 0;
+    let legs = 0;
+    const server: Server = createServer((req, res) => {
+        if (req.method === "GET" && String(req.url || "").endsWith("/upload-offset")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, offset: landedLen }));
+            return;
+        }
+        legs++;
+        const range = typeof req.headers["content-range"] === "string"
+            ? /^bytes (\d+)-(\d+)\/(\d+)$/.exec(req.headers["content-range"])
+            : null;
+        assert.ok(range, "a resumable gateway must receive Content-Range");
+        assert.equal(Number(range![1]), landedLen, "the leg must continue from the gateway offset");
+        if (legs === 1) {
+            // Drop the first leg mid-body; what arrived is the resume point.
+            const partial: Buffer[] = [];
+            let got = 0;
+            let dropped = false;
+            req.on("data", (c: Buffer) => {
+                if (dropped) return;
+                partial.push(Buffer.from(c));
+                got += c.length;
+                if (got >= 1024 * 1024) {
+                    dropped = true;
+                    const bytes = Buffer.concat(partial);
+                    landed.push(bytes);
+                    landedLen += bytes.length;
+                    req.socket.destroy();
+                }
+            });
+            return;
+        }
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(Buffer.from(c)));
+        req.on("end", () => {
+            landed.push(Buffer.concat(chunks));
+            landedLen += Buffer.concat(chunks).length;
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, token: "tok", size: landedLen, complete: true }));
+        });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+        const result = await mirrorFilesBlobToGateway({
+            gatewayBase: `http://127.0.0.1:${port}`,
+            uploadSecret: "s3cret",
+            transferId: "tr1",
+            batchId: "b0",
+            filePath,
+            size: body.length,
+        });
+        assert.ok(result, "mirror must succeed after resuming");
+        assert.equal(result.token, "tok");
+        assert.equal(legs, 2, "exactly one resumption after the dropped leg");
+        assert.ok(Buffer.concat(landed).equals(body), "gateway bytes must equal the source");
+    } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(root, { recursive: true, force: true });
+    }
+});
+
+test("gateway without the resumable route gets one plain full PUT", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-blob-mirror-plain-"));
+    const filePath = join(root, "blob.bin");
+    const body = randomBytes(64 * 1024);
+    await writeFile(filePath, body);
+    const received: Buffer[] = [];
+    let sawRange = false;
+    const server: Server = createServer((req, res) => {
+        if (req.method === "GET") {
+            res.writeHead(404);
+            res.end();
+            return;
+        }
+        if (req.headers["content-range"]) sawRange = true;
+        const chunks: Buffer[] = [];
+        req.on("data", (c: Buffer) => chunks.push(Buffer.from(c)));
+        req.on("end", () => {
+            received.push(Buffer.concat(chunks));
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: true, token: "plain", size: body.length }));
+        });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    try {
+        const result = await mirrorFilesBlobToGateway({
+            gatewayBase: `http://127.0.0.1:${port}`,
+            uploadSecret: "s3cret",
+            transferId: "tr1",
+            batchId: "b0",
+            filePath,
+            size: body.length,
+        });
+        assert.ok(result);
+        assert.equal(result.token, "plain");
+        assert.equal(sawRange, false, "a legacy gateway must not receive a partial body");
+        assert.ok(Buffer.concat(received).equals(body));
+    } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(root, { recursive: true, force: true });
     }
 });

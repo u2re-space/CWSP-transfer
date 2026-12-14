@@ -398,15 +398,24 @@ public final class FilesBlobStore {
             Log.w(TAG, "mirror: no client token — keep local URL");
             return local != null ? local : new PutResult(false, "", "", "no-token");
         }
+        // Resumable upload: a gateway that exposes upload-offset takes
+        // Content-Range legs, so a dropped LTE/WAN leg continues instead of
+        // re-sending a multi-hundred-MiB batch.
+        long[] probe = gatewayUploadOffset(base, transferId, batchId, uploadSecret);
+        boolean resumable = probe[0] == 1L;
+        long offset = resumable ? probe[1] : 0L;
+        int maxAttempts = resumable ? 4 : 2;
+
         // WHY (WAN/WAN stability): one quick retry on transient IO/5xx — LTE flaps
         // and gateway restarts otherwise look like random "failed" mid-bar.
         PutResult last = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
             if (FilesTransferControl.isAborted(transferId)) {
                 return new PutResult(false, "", "", "CWSP_FILES_ABORTED");
             }
             if (attempt > 0) {
-                Log.i(TAG, "mirror PUT retry attempt=" + attempt + " base=" + base);
+                Log.i(TAG, "mirror PUT retry attempt=" + attempt + " base=" + base
+                        + " offset=" + offset + " resumable=" + resumable);
                 try { Thread.sleep(400L * attempt); } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
@@ -414,9 +423,18 @@ public final class FilesBlobStore {
             }
             last = mirrorPutToGatewayOnce(
                     context, transferId, batchId, source, mimeType, base, uploadSecret,
-                    local, progress);
+                    local, progress, offset, resumable);
             if (last != null && last.ok) return last;
             if (last != null && "CWSP_FILES_ABORTED".equals(last.error)) return last;
+            if (resumable) {
+                long[] next = gatewayUploadOffset(base, transferId, batchId, uploadSecret);
+                if (next[0] != 1L || next[1] == offset) {
+                    // Nothing landed on this leg — a restart cannot do better.
+                    break;
+                }
+                offset = next[1];
+                continue;
+            }
             // Retry only transport-ish failures (not auth / bad-args).
             String err = last != null ? String.valueOf(last.error) : "";
             boolean retryable = err.startsWith("http-5")
@@ -433,6 +451,46 @@ public final class FilesBlobStore {
         return last != null ? last : (local != null ? local : new PutResult(false, "", "", "mirror-failed"));
     }
 
+    /**
+     * Ask the gateway how many bytes of an upload already landed.
+     *
+     * @return {@code {supported (1/0), offset}}; supported=0 for a gateway
+     *         without the resumable route (404/405/any non-2xx).
+     */
+    private static long[] gatewayUploadOffset(
+            String base, String transferId, String batchId, String secret
+    ) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(base + "/files/blob/"
+                    + java.net.URLEncoder.encode(transferId, "UTF-8")
+                    + "/"
+                    + java.net.URLEncoder.encode(batchId, "UTF-8")
+                    + "/upload-offset");
+            conn = (HttpURLConnection) url.openConnection();
+            String host = url.getHost();
+            conn.setConnectTimeout(isPrivateLanHost(host) || isLanGatewayHost(host) ? 3_000 : 15_000);
+            conn.setReadTimeout(15_000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("X-CWSP-Files-Upload-Secret", secret);
+            if (conn instanceof HttpsURLConnection) {
+                applyInsecureTls((HttpsURLConnection) conn);
+            }
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) return new long[]{0L, 0L};
+            String body = readUtf8Limited(conn.getInputStream(), 8192);
+            long offset = new JSONObject(body != null ? body : "{}").optLong("offset", 0L);
+            return new long[]{1L, Math.max(0L, offset)};
+        } catch (Exception e) {
+            return new long[]{0L, 0L};
+        } finally {
+            if (conn != null) {
+                try { conn.disconnect(); } catch (Exception ignored) { /* */ }
+            }
+        }
+    }
+
     private static PutResult mirrorPutToGatewayOnce(
             Context context,
             String transferId,
@@ -442,7 +500,9 @@ public final class FilesBlobStore {
             String base,
             String uploadSecret,
             PutResult local,
-            UploadProgress progress
+            UploadProgress progress,
+            long offset,
+            boolean useRange
     ) {
         HttpURLConnection conn = null;
         try {
@@ -470,7 +530,12 @@ public final class FilesBlobStore {
                 conn.setRequestProperty("X-CWSP-Files-Mime", mimeType);
             }
             conn.setRequestProperty("X-CWSP-Files-Upload-Secret", uploadSecret);
-            conn.setFixedLengthStreamingMode(total);
+            if (useRange) {
+                conn.setRequestProperty(
+                        "Content-Range",
+                        "bytes " + offset + "-" + (total - 1L) + "/" + total);
+            }
+            conn.setFixedLengthStreamingMode(total - offset);
             if (conn instanceof HttpsURLConnection) {
                 // COMPAT: gateway may use LAN/self-signed certs (same as APK update).
                 applyInsecureTls((HttpsURLConnection) conn);
@@ -478,23 +543,34 @@ public final class FilesBlobStore {
             FilesTransferControl.bindConnection(transferId, conn);
             try (InputStream in = new FileInputStream(source);
                  OutputStream out = conn.getOutputStream()) {
+                // Resume leg: continue from the bytes the gateway already has.
+                long skipped = 0L;
+                while (skipped < offset) {
+                    long step = in.skip(offset - skipped);
+                    if (step <= 0L) {
+                        if (in.read() < 0) break;
+                        step = 1L;
+                    }
+                    skipped += step;
+                }
                 byte[] buf = new byte[MIRROR_PUT_BUF];
                 int n;
                 long uploaded = 0L;
                 long lastProgress = 0L;
+                long legTotal = total - offset;
                 while ((n = in.read(buf)) > 0) {
                     FilesTransferControl.throwIfAborted(transferId);
                     out.write(buf, 0, n);
                     uploaded += n;
                     // Throttle UI callbacks (~256 KiB) so NotificationManager does not stall the PUT.
-                    if (progress != null && (uploaded - lastProgress >= 256L * 1024L || uploaded >= total)) {
+                    if (progress != null && (uploaded - lastProgress >= 256L * 1024L || uploaded >= legTotal)) {
                         lastProgress = uploaded;
-                        progress.onBytes(uploaded, total);
+                        progress.onBytes(offset + uploaded, total);
                     }
                 }
                 out.flush();
                 if (progress != null && uploaded > 0) {
-                    progress.onBytes(uploaded, total);
+                    progress.onBytes(offset + uploaded, total);
                 }
             }
             int code = conn.getResponseCode();

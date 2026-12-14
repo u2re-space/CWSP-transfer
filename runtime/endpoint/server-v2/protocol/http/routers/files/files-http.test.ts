@@ -533,3 +533,154 @@ test("PUT over the body cap is 413 and keeps the previous blob intact", async ()
         else process.env.CWS_FILES_BLOB_BODY_LIMIT_BYTES = previous;
     }
 });
+
+test("resumable PUT appends with Content-Range and completes at the declared total", async () => {
+    const ctx = await setup();
+    try {
+        const secretHeaders = {
+            "content-type": "application/octet-stream",
+            "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET
+        };
+        const first = await ctx.app.inject({
+            method: "PUT",
+            url: "/files/blob/trUp/b0",
+            headers: { ...secretHeaders, "content-range": "bytes 0-4/10" },
+            payload: Buffer.from("01234")
+        });
+        assert.equal(first.statusCode, 202);
+        assert.equal(first.json().complete, false);
+        assert.equal(first.json().offset, 5);
+
+        const offset = await ctx.app.inject({
+            method: "GET",
+            url: "/files/blob/trUp/b0/upload-offset",
+            headers: { "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET }
+        });
+        assert.equal(offset.statusCode, 200);
+        assert.equal(offset.json().offset, 5);
+
+        const second = await ctx.app.inject({
+            method: "PUT",
+            url: "/files/blob/trUp/b0",
+            headers: { ...secretHeaders, "content-range": "bytes 5-9/10" },
+            payload: Buffer.from("56789")
+        });
+        assert.equal(second.statusCode, 200);
+        assert.equal(second.json().complete, true);
+        assert.equal(second.json().size, 10);
+
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trUp/b0?token=${encodeURIComponent(second.json().token)}`
+        });
+        assert.equal(get.statusCode, 200);
+        assert.equal(get.rawPayload.toString("utf8"), "0123456789");
+
+        // Completed upload leaves no part behind.
+        const after = await ctx.app.inject({
+            method: "GET",
+            url: "/files/blob/trUp/b0/upload-offset",
+            headers: { "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET }
+        });
+        assert.equal(after.json().offset, 0);
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("resumable PUT at a stale offset is 409 with the current Upload-Offset", async () => {
+    const ctx = await setup();
+    try {
+        const headers = {
+            "content-type": "application/octet-stream",
+            "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET
+        };
+        await ctx.app.inject({
+            method: "PUT",
+            url: "/files/blob/trUp2/b0",
+            headers: { ...headers, "content-range": "bytes 0-4/10" },
+            payload: Buffer.from("01234")
+        });
+        const stale = await ctx.app.inject({
+            method: "PUT",
+            url: "/files/blob/trUp2/b0",
+            headers: { ...headers, "content-range": "bytes 2-9/10" },
+            payload: Buffer.from("23456789")
+        });
+        assert.equal(stale.statusCode, 409);
+        assert.equal(stale.headers["upload-offset"], "5");
+        assert.equal(stale.json().offset, 5);
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("an in-flight upload never replaces the previous blob", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trUp3", "b0", "first");
+        const partial = await ctx.app.inject({
+            method: "PUT",
+            url: "/files/blob/trUp3/b0",
+            headers: {
+                "content-type": "application/octet-stream",
+                "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET,
+                "content-range": "bytes 0-2/10"
+            },
+            payload: Buffer.from("abc")
+        });
+        assert.equal(partial.statusCode, 202);
+
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trUp3/b0?token=${encodeURIComponent(token)}`
+        });
+        assert.equal(get.statusCode, 200);
+        assert.equal(get.rawPayload.toString("utf8"), "first");
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("upload-offset requires an upload credential", async () => {
+    const ctx = await setup();
+    try {
+        const denied = await ctx.app.inject({
+            method: "GET",
+            url: "/files/blob/trUp4/b0/upload-offset"
+        });
+        assert.equal(denied.statusCode, 401);
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("DELETE drops an in-flight upload part", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trUp5", "b0", "first");
+        await ctx.app.inject({
+            method: "PUT",
+            url: "/files/blob/trUp5/b0",
+            headers: {
+                "content-type": "application/octet-stream",
+                "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET,
+                "content-range": "bytes 0-2/10"
+            },
+            payload: Buffer.from("abc")
+        });
+        const del = await ctx.app.inject({
+            method: "DELETE",
+            url: `/files/blob/trUp5/b0?token=${encodeURIComponent(token)}`
+        });
+        assert.equal(del.statusCode, 200);
+        const offset = await ctx.app.inject({
+            method: "GET",
+            url: "/files/blob/trUp5/b0/upload-offset",
+            headers: { "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET }
+        });
+        assert.equal(offset.json().offset, 0);
+    } finally {
+        await teardown(ctx);
+    }
+});

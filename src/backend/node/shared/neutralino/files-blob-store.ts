@@ -432,8 +432,198 @@ export function resolveGatewayHttpBase(candidates: unknown[]): string | null {
     return lan || wan;
 }
 
+/** Max upload legs (first + resumptions) for one gateway mirror. */
+const MIRROR_MAX_LEGS = 4;
+
+/**
+ * Ask the gateway how many bytes of an upload already landed.
+ * A gateway without the resumable route (404/405) reports `supported: false`
+ * and the caller falls back to a plain full PUT.
+ */
+function gatewayUploadOffset(
+    putUrl: string,
+    secret: string,
+): Promise<{ supported: boolean; offset: number }> {
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (supported: boolean, offset = 0): void => {
+            if (settled) return;
+            settled = true;
+            resolve({ supported, offset });
+        };
+        try {
+            const target = new URL(`${putUrl}/upload-offset`);
+            const isHttps = target.protocol === "https:";
+            const reqFn = isHttps ? httpsRequest : httpRequest;
+            const req = reqFn(
+                {
+                    protocol: target.protocol,
+                    hostname: target.hostname,
+                    port: target.port || (isHttps ? 443 : 80),
+                    path: target.pathname + target.search,
+                    method: "GET",
+                    rejectUnauthorized: false,
+                    timeout: 15_000,
+                    headers: {
+                        Accept: "application/json",
+                        "X-CWSP-Files-Upload-Secret": secret,
+                    },
+                },
+                (res: IncomingMessage) => {
+                    const chunks: Buffer[] = [];
+                    res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+                    res.on("end", () => {
+                        const code = res.statusCode || 0;
+                        if (code < 200 || code >= 300) {
+                            done(false);
+                            return;
+                        }
+                        let offset = 0;
+                        try {
+                            offset = Number(JSON.parse(Buffer.concat(chunks).toString("utf8"))?.offset) || 0;
+                        } catch {
+                            /* keep 0 */
+                        }
+                        done(true, Math.max(0, Math.floor(offset)));
+                    });
+                },
+            );
+            req.on("error", () => done(false));
+            req.on("timeout", () => {
+                try {
+                    req.destroy();
+                } catch {
+                    /* */
+                }
+                done(false);
+            });
+            req.end();
+        } catch {
+            done(false);
+        }
+    });
+}
+
+/** One PUT leg of a gateway mirror (full body, or a Content-Range slice). */
+function putMirrorLeg(input: {
+    putUrl: string;
+    secret: string;
+    filePath: string;
+    mimeType?: string;
+    size: number;
+    offset: number;
+    useRange: boolean;
+    transferId: string;
+    batchId: string;
+}): Promise<{ url: string; token: string; size: number } | null> {
+    const { putUrl, secret, filePath, size, offset, useRange } = input;
+    const target = new URL(putUrl);
+    const isHttps = target.protocol === "https:";
+    const reqFn = isHttps ? httpsRequest : httpRequest;
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (value: { url: string; token: string; size: number } | null): void => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+        const req = reqFn(
+            {
+                protocol: target.protocol,
+                hostname: target.hostname,
+                port: target.port || (isHttps ? 443 : 80),
+                path: target.pathname + target.search,
+                method: "PUT",
+                headers: {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": String(size - offset),
+                    "X-CWSP-Files-Upload-Secret": secret,
+                    ...(useRange
+                        ? { "Content-Range": `bytes ${offset}-${size - 1}/${size}` }
+                        : {}),
+                    ...(input.mimeType ? { "X-CWSP-Files-Mime": input.mimeType } : {}),
+                },
+                // COMPAT: fleet self-signed TLS on .200 / WAN entry.
+                rejectUnauthorized: false,
+                // WHY: GB PUT at ~5–20 MiB/s needs many minutes; 180s aborted
+                // Neu→Cap gigabyte mirrors → Cap Accept had no gateway URL.
+                timeout: Math.max(180_000, Math.min(3_600_000, Math.ceil(size / (512 * 1024)) * 1000 + 60_000)),
+            },
+            (res: IncomingMessage) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+                res.on("end", () => {
+                    const body = Buffer.concat(chunks).toString("utf8");
+                    const code = res.statusCode || 0;
+                    if (code < 200 || code >= 300) {
+                        console.warn(
+                            JSON.stringify({
+                                channel: "cwsp-files-hub",
+                                event: "gateway-mirror-fail",
+                                code,
+                                body: body.slice(0, 200),
+                                size,
+                                offset,
+                            }),
+                        );
+                        done(null);
+                        return;
+                    }
+                    let token = "";
+                    try {
+                        token = String(JSON.parse(body)?.token || "");
+                    } catch {
+                        /* */
+                    }
+                    if (!token) {
+                        done(null);
+                        return;
+                    }
+                    const url =
+                        `${target.origin}/files/blob/${input.transferId}/${input.batchId}`
+                        + `?token=${encodeURIComponent(token)}`;
+                    console.log(
+                        JSON.stringify({
+                            channel: "cwsp-files-hub",
+                            event: "gateway-mirror-ok",
+                            transferId: input.transferId,
+                            batchId: input.batchId,
+                            size,
+                            offset,
+                            url,
+                        }),
+                    );
+                    done({ url, token, size });
+                });
+            },
+        );
+        req.on("error", (err) => {
+            console.warn(
+                JSON.stringify({
+                    channel: "cwsp-files-hub",
+                    event: "gateway-mirror-error",
+                    offset,
+                    error: err instanceof Error ? err.message : String(err),
+                }),
+            );
+            done(null);
+        });
+        req.on("timeout", () => {
+            try {
+                req.destroy();
+            } catch {
+                /* */
+            }
+            done(null);
+        });
+        createReadStream(filePath, { start: offset }).pipe(req);
+    });
+}
+
 /**
  * Stream local blob file to gateway PUT `/files/blob/:t/:b`.
+ * WHY resumable: a dropped LTE/WAN upload leg continues from the bytes the
+ * gateway already has instead of re-sending a multi-hundred-MiB batch.
  * @returns public GET URL with minted token, or null on failure
  */
 export async function mirrorFilesBlobToGateway(input: {
@@ -460,98 +650,33 @@ export async function mirrorFilesBlobToGateway(input: {
     if (size <= 0) return null;
 
     const putUrl = `${base}/files/blob/${encodeURIComponent(input.transferId)}/${encodeURIComponent(input.batchId)}`;
-    const target = new URL(putUrl);
-    const isHttps = target.protocol === "https:";
-    const reqFn = isHttps ? httpsRequest : httpRequest;
-
-    return await new Promise((resolve) => {
-        const req = reqFn(
-            {
-                protocol: target.protocol,
-                hostname: target.hostname,
-                port: target.port || (isHttps ? 443 : 80),
-                path: target.pathname + target.search,
-                method: "PUT",
-                headers: {
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": String(size),
-                    "X-CWSP-Files-Upload-Secret": secret,
-                    ...(input.mimeType
-                        ? { "X-CWSP-Files-Mime": input.mimeType }
-                        : {})
-                },
-                // COMPAT: fleet self-signed TLS on .200 / WAN entry.
-                rejectUnauthorized: false,
-                // WHY: GB PUT at ~5–20 MiB/s needs many minutes; 180s aborted
-                // Neu→Cap gigabyte mirrors → Cap Accept had no gateway URL.
-                timeout: Math.max(180_000, Math.min(3_600_000, Math.ceil(size / (512 * 1024)) * 1000 + 60_000))
-            },
-            (res: IncomingMessage) => {
-                const chunks: Buffer[] = [];
-                res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-                res.on("end", () => {
-                    const body = Buffer.concat(chunks).toString("utf8");
-                    const code = res.statusCode || 0;
-                    if (code < 200 || code >= 300) {
-                        console.warn(
-                            JSON.stringify({
-                                channel: "cwsp-files-hub",
-                                event: "gateway-mirror-fail",
-                                code,
-                                body: body.slice(0, 200),
-                                size
-                            })
-                        );
-                        resolve(null);
-                        return;
-                    }
-                    let token = "";
-                    try {
-                        token = String(JSON.parse(body)?.token || "");
-                    } catch {
-                        /* */
-                    }
-                    if (!token) {
-                        resolve(null);
-                        return;
-                    }
-                    const url =
-                        `${base}/files/blob/${input.transferId}/${input.batchId}`
-                        + `?token=${encodeURIComponent(token)}`;
-                    console.log(
-                        JSON.stringify({
-                            channel: "cwsp-files-hub",
-                            event: "gateway-mirror-ok",
-                            transferId: input.transferId,
-                            batchId: input.batchId,
-                            size,
-                            url
-                        })
-                    );
-                    resolve({ url, token, size });
-                });
-            }
-        );
-        req.on("error", (err) => {
-            console.warn(
-                JSON.stringify({
-                    channel: "cwsp-files-hub",
-                    event: "gateway-mirror-error",
-                    error: err instanceof Error ? err.message : String(err)
-                })
-            );
-            resolve(null);
+    const probe = await gatewayUploadOffset(putUrl, secret);
+    // COMPAT: a gateway without the resumable route gets one plain full PUT.
+    const maxLegs = probe.supported ? MIRROR_MAX_LEGS : 1;
+    let offset = probe.supported ? probe.offset : 0;
+    for (let leg = 1; leg <= maxLegs; leg++) {
+        const result = await putMirrorLeg({
+            putUrl,
+            secret,
+            filePath: input.filePath,
+            mimeType: input.mimeType,
+            size,
+            offset,
+            useRange: probe.supported,
+            transferId: input.transferId,
+            batchId: input.batchId,
         });
-        req.on("timeout", () => {
-            try {
-                req.destroy();
-            } catch {
-                /* */
-            }
-            resolve(null);
-        });
-        createReadStream(input.filePath).pipe(req);
-    });
+        if (result) return result;
+        if (!probe.supported) return null;
+        const next = await gatewayUploadOffset(putUrl, secret);
+        if (!next.supported) return null;
+        if (next.offset === offset) {
+            // Nothing landed on this leg — a restart cannot do better.
+            return null;
+        }
+        offset = next.offset;
+    }
+    return null;
 }
 
 /**
