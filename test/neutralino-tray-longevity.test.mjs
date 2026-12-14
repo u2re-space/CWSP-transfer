@@ -221,22 +221,26 @@ test("clipboard self-loop guards: ask seed + content echo + Android writeText ec
     assert.match(policy, /12_000L,\s*12_000L/);
 });
 
-test("dismiss sticky prevents Ctrl+C toast reopen loop", () => {
+test("dismiss sticky prevents Ctrl+C prompt reopen loop", () => {
     const hub = read("src/backend/node/shared/neutralino/clipboard-hub.ts");
-    const toast = read("resources/clipboard-prompt/prompt-toast.ps1");
-    const host = read("src/backend/node/shared/neutralino/clipboard-prompt-host.ts");
+    const controller = read(
+        "src/frontend/web/neutralino/web/clipboard-prompt/prompt-controller.ts"
+    );
     assert.match(hub, /stickyDismissedOutboundText/);
     assert.match(hub, /stickyDismissedOutboundImageHash/);
     assert.match(hub, /stickyTextLen/);
     // WHY: Share must stick too — otherwise same Ctrl+C reopens after Share.
     assert.match(hub, /prompt-share[\s\S]*stickyDismissedOutboundText/);
-    assert.match(toast, /dismissedFingerprint/);
-    // WHY: silent Close-Toast after Share UI left hub hold → respawn blink storm.
-    assert.match(toast, /only latch after success|actionSent = \$true/);
-    assert.match(host, /RAPID_EXIT_BACKOFF_MS/);
-    // WHY: 10s timer must close even when GET is empty after hub dismissed.
-    assert.match(toast, /Get-ToastRemainingMs|expiresAt/);
-    assert.match(toast, /stateWasVisible[\s\S]*deadline[\s\S]*Close-Toast "dismiss"/);
+    // WHY: the client must latch the fingerprint it acted on, or the hub
+    // re-publishing the same ask reopens the prompt.
+    assert.match(controller, /dismissedFingerprint/);
+    assert.match(controller, /fingerprint\(next\) === dismissedFingerprint/);
+    // WHY: the latch must only be taken after the POST succeeds — a failed action
+    // must resume the countdown instead of silently swallowing the prompt.
+    assert.match(controller, /await transport\.postAction\(action\)[\s\S]*dismissedFingerprint = lastFingerprint/);
+    // WHY: the timer must still fire when GET is empty after the hub dismissed.
+    assert.match(controller, /remainingMs <= 0/);
+    assert.match(controller, /postAction\("dismiss"\)/);
 });
 
 test("Windows clipboard lock after idle soft-fails ContainsImage and does not re-arm ask", () => {

@@ -280,8 +280,6 @@ export async function main(): Promise<void> {
         imageDataUrl?: string;
         imageFilePath?: string;
     }): Promise<boolean> => false;
-    // WHY: Silent Mode toggle may fire before promptHost is constructed.
-    let stopPromptToast = (): void => undefined;
 
     const runtime = useWebnative
         ? await startWebnativeBackend({
@@ -341,7 +339,6 @@ export async function main(): Promise<void> {
               onSilentModeGet: () => readSilentMode(packageRoot),
               onSilentModeSet: (enabled) => {
                   const next = writeSilentMode(packageRoot, enabled);
-                  if (next) stopPromptToast();
                   console.log(JSON.stringify({
                       channel: "cwsp-silent-mode",
                       event: "set",
@@ -586,19 +583,6 @@ export async function main(): Promise<void> {
     // Seed Transfer History store early (WebView History tab polls control).
     getNeuTransferHistoryStore(packageRoot);
 
-    // Native toast host (NOT a second Neutralino). Spawned when a prompt is active.
-    const promptHost = createClipboardPromptHost({
-        packageRoot,
-        getAuth: () => ({ port: runtime.auth.port, key: runtime.auth.key })
-    });
-    stopPromptToast = () => {
-        try {
-            promptHost.stop();
-        } catch {
-            /* */
-        }
-    };
-
     // WHY: exit when Neutralino host dies. If only extNode dies, keep serving
     // loopback control so a tray WebView can still reach settings/clipboard.
     const parentPid = Number(process.env.CWSP_PARENT_PID || 0);
@@ -617,11 +601,6 @@ export async function main(): Promise<void> {
             };
             if (nlPid > 0) {
                 if (!probe(nlPid)) {
-                    try {
-                        promptHost.dispose();
-                    } catch {
-                        /* ignore */
-                    }
                     if (parentWatch) clearInterval(parentWatch);
                     process.exit(0);
                 }
@@ -639,19 +618,22 @@ export async function main(): Promise<void> {
                 return;
             }
             if (parentPid > 0 && !probe(parentPid)) {
-                try {
-                    promptHost.dispose();
-                } catch {
-                    /* ignore */
-                }
                 if (parentWatch) clearInterval(parentWatch);
                 process.exit(0);
             }
         }, 2000);
     }
+    // WHY: the prompt lives in its OWN Neutralino process (borderless / transparent /
+    // always-on-top / skipTaskbar) so it survives minimizing the main window.
+    const promptHost = createClipboardPromptHost({
+        packageRoot,
+        getAuth: () => ({ port: runtime.auth.port, key: runtime.auth.key })
+    });
+    promptHost.ensureRunning();
+
     const shutdown = () => {
         try {
-            promptHost.dispose();
+            promptHost.stop();
         } catch {
             /* ignore */
         }
@@ -686,20 +668,15 @@ export async function main(): Promise<void> {
                 try {
                     upsertClipboardPromptHistory(packageRoot, state);
                 } catch {
-                    /* history must not break toast */
+                    /* history must not break prompt */
                 }
-                // WHY: Silent Mode — History still records; toast/popup stays down.
-                if (readSilentMode(packageRoot)) {
-                    try {
-                        promptHost.release();
-                    } catch {
-                        /* */
-                    }
-                    return;
+                try {
+                    promptHost.ensureRunning();
+                } catch {
+                    /* window host must not break hub */
                 }
-                // WHY: soft release on null — hard stop blocked the next spawn (Windows host).
-                if (state) promptHost.ensureRunning();
-                else promptHost.release();
+                // WHY: the prompt UI is a polling WebView client (Document PiP /
+                // overlay) — nothing to spawn or release here.
               },
               onInboundFilesPacket: (packet) => {
                   if (!filesHubRef) return;
@@ -776,8 +753,16 @@ export async function main(): Promise<void> {
         hubReload = () => clipboardHub.reload();
         peerWireIngest = (raw) => clipboardHub.ingestPeerWire(raw);
         // WHY: control RPC delegates /service/clipboard-prompt to the live hub instance.
-        hubPromptGet = () =>
-            clipboardHub.getPromptState() as unknown as Record<string, unknown> | null;
+        hubPromptGet = () => {
+            // WHY: the prompt UI is a polling client (standalone window / overlay),
+            // so Silent Mode has to be enforced here.
+            if (readSilentMode(packageRoot)) return null;
+            const state = clipboardHub.getPromptState() as unknown as Record<string, unknown> | null;
+            // WHY: the main window only falls back to its in-page overlay when the
+            // standalone prompt window is NOT running, so the two UIs never show the
+            // same prompt twice.
+            return state ? { ...state, hostRunning: promptHost.running } : null;
+        };
         // WHY: `take` Accepts inbound ask and returns full text for CRX Paste bypass.
         hubPromptAction = (action) =>
             action === "take"
@@ -876,6 +861,11 @@ export async function main(): Promise<void> {
             },
             onFilesPromptUpdate: (state: FilesPromptState | null) => {
                 try {
+                    promptHost.ensureRunning();
+                } catch {
+                    /* window host must not break files hub */
+                }
+                try {
                     const progress =
                         state?.transferId && filesHub
                             ? filesHub.getSession(state.transferId)?.progress ?? null
@@ -934,6 +924,19 @@ const isDirectRun =
         process.argv[1].endsWith("/linux/index.js"));
 
 if (isDirectRun) {
+    // WHY: a background timer's unhandled rejection used to kill the backend, which
+    // takes the control RPC (:29110) down and makes the WebView lose /service/config.
+    // Keep serving and log loudly instead of exiting.
+    process.on("unhandledRejection", (reason: unknown) => {
+        console.error(
+            JSON.stringify({
+                channel: "cwsp-backend",
+                event: "unhandled-rejection",
+                platform: "linux",
+                reason: reason instanceof Error ? reason.message : String(reason)
+            })
+        );
+    });
     void main().catch((error: unknown) => {
         console.error("[CWSP Neutralino/linux] backend failed", error);
         process.exitCode = 1;

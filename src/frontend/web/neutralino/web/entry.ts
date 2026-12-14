@@ -2,8 +2,9 @@
  * Filename: entry.ts
  * FullPath: apps/CWSP-reborn/src/frontend/web/neutralino/web/entry.ts
  * Change date and time: 17.45.00_14.07.2026
- * Reason for changes: Start clipboard prompt popup bridge after boot so the main WebView
- *   spawns the standalone popup window on the first clipboard prompt from the Node hub.
+ * Reason for changes: Start the clipboard prompt after boot. It renders into the
+ *   Document Picture-in-Picture window when one is open, otherwise into an overlay
+ *   in this window — the Node→PowerShell WinForms toast is gone.
  */
 
 import { bootMinimal } from "boot/BootLoader";
@@ -19,6 +20,32 @@ import {
     registerSettingsSyncArm,
     type SettingsSyncArm
 } from "./settings/ts/settings-sync-adapter";
+import { startClipboardPrompt } from "./clipboard-prompt/index";
+
+/*
+ * WHY: the settings view reports what it actually resolved through
+ * `globalThis.__CWSP_FRONTEND_DEBUG__.log` —
+ *   "mounted profile=… surface=… tabs=… panels=… active=…"
+ * That API is only installed by `boot/frontend-debug-capture`, which this shell does
+ * not import, so the line never printed and the settings-profile pruning was
+ * invisible. Install a console-forwarding shim so it always reaches DevTools.
+ */
+try {
+    const g = globalThis as unknown as {
+        __CWSP_FRONTEND_DEBUG__?: {
+            log?: (scope: string, level: string, msg: string, data?: unknown) => void;
+        };
+    };
+    if (typeof g.__CWSP_FRONTEND_DEBUG__?.log !== "function") {
+        g.__CWSP_FRONTEND_DEBUG__ = {
+            log: (scope: string, level: string, msg: string, data?: unknown) => {
+                console.log(`[${scope}:${level}] ${msg}`, data ?? "");
+            }
+        };
+    }
+} catch {
+    /* ignore */
+}
 
 const enabledViews = ["minimal", "network", "settings", "history"] as const;
 
@@ -261,9 +288,10 @@ async function boot(): Promise<void> {
         applyAuthGlobals(live);
         await syncClipboardHubCredentials(live);
     })();
-    // WHY: clipboard prompt UI is an independent Neutralino process spawned by Node hub
-    // (clipboard-prompt-host). Main WebView window.create re-runs extensions and is dead.
-    // Do not start clipboard-prompt-bridge here.
+    // WHY: the clipboard prompt now lives in THIS WebView (Document Picture-in-Picture
+    // with a main-window overlay fallback), replacing the Node→PowerShell WinForms
+    // toast. It polls /service/clipboard-prompt itself, so nothing has to spawn it.
+    startClipboardPrompt();
 }
 
 void boot().catch((error: unknown) => {

@@ -27,8 +27,13 @@
         "events.*",
         "extensions.*",
         "debug.*",
-        "computer.*"
+        "computer.*",
+        "filesystem.readFile",
+        "filesystem.writeFile"
     ],
+    "filesystemScopes": {
+        "${NL_PATH}/.tmp": "read-write"
+    },
     "globalVariables": {
         "CWSP_TITLE": "CWSP Neutralino",
         "CWSP_CLIENT_ID": "L-110"
@@ -60,14 +65,18 @@
                 "CWSP_TITLE": "CWSP Neutralino",
                 "CWSP_CLIENT_ID": "L-110"
             },
-            "nativeBlockList": ["filesystem.*"],
+            "nativeBlockList": [
+                "filesystem.*"
+            ],
             "useLogicalPixels": true,
             "inspector": true,
             "enableInspector": true
         },
         "cloud": {
             "url": "/#cloud",
-            "nativeAllowList": ["app.*"],
+            "nativeAllowList": [
+                "app.*"
+            ],
             "useLogicalPixels": true
         },
         "chrome": {
@@ -89,7 +98,10 @@
             "exitProcessOnClose": false,
             "useSavedState": false,
             "args": "--user-agent=\"Neutralinojs chrome mode\"",
-            "nativeBlockList": ["filesystem.*", "os.*"]
+            "nativeBlockList": [
+                "filesystem.*",
+                "os.*"
+            ]
         }
     },
     "cli": {
@@ -98,8 +110,8 @@
         "extensionsPath": "/extensions/",
         "clientLibrary": "/resources/js/neutralino.js",
         "icon": "/resources/icons/appIcon.ico",
-        "binaryVersion": "6.2.0",
-        "clientVersion": "6.2.0"
+        "binaryVersion": "6.11.0",
+        "clientVersion": "6.11.0"
     },
     "extensions": [
         {

@@ -5,7 +5,9 @@
  * Reason for changes: Default exit when Neutralino.exe dies (tray Quit) so Node
  *   does not orphan. Opt-in CWSP_KEEP_WITHOUT_NEUTRALINO=1 for headless keep-alive.
  *   Write .tmp/cwsp-backend.pid for extNode stopPackagedBackend (adopted case).
- *   2026-07-17b: onPromptUpdate(null) → promptHost.release() (not stop).
+ *   2026-12-14: Win32 WinForms toast removed. The prompt UI is the WebView
+ *   (Document Picture-in-Picture + main-window overlay) polling
+ *   /service/clipboard-prompt; Silent Mode is enforced in hubPromptGet.
  *   2026-07-18: keep control/hub alive if only extNode IPC dies.
  *   2026-07-20: portable .config beside exe; backend may run from TEMP tar.gz unpack.
  *   2026-07-21: wall-clock gap after sleep/resume → clipboardHub.reload().
@@ -422,8 +424,6 @@ export async function main(): Promise<void> {
         ok: false,
         error: "files-hub-not-ready"
     });
-    // WHY: Silent Mode toggle may fire before promptHost is constructed.
-    let stopPromptToast = (): void => undefined;
 
     const runtime = useWebnative
         ? await startWebnativeBackend({
@@ -484,8 +484,6 @@ export async function main(): Promise<void> {
               onSilentModeGet: () => readSilentMode(packageRoot),
               onSilentModeSet: (enabled) => {
                   const next = writeSilentMode(packageRoot, enabled);
-                  // WHY: promptHost is created after control boot — use late-bound stop.
-                  if (next) stopPromptToast();
                   console.log(JSON.stringify({
                       channel: "cwsp-silent-mode",
                       event: "set",
@@ -755,42 +753,28 @@ export async function main(): Promise<void> {
     // Seed Transfer History store early (WebView History tab polls control).
     getNeuTransferHistoryStore(packageRoot);
 
-    // Independent native toast (WinForms PS1 on Windows — NOT a second Neutralino).
-    // WHY: crash-loop give-up must clear clipboard holds, but must NOT decline a
-    // pending files Accept (toast auth/port flaps would silently drop Cap→desk).
+    // WHY: the prompt UI is the WebView (Document PiP / overlay) polling
+    // /service/clipboard-prompt — there is no spawned toast process to manage.
     let filesPromptExpiresAt = 0;
+
+    // WHY: the prompt lives in its OWN Neutralino process (borderless / transparent /
+    // always-on-top / skipTaskbar) so it survives minimizing the main window — neither
+    // the in-page overlay nor a Document PiP window does.
     const promptHost = createClipboardPromptHost({
         packageRoot,
-        // WHY: control may fall back (Cursor on 18765) — always use the bound port.
         getAuth: () => ({ port: runtime.auth.port, key: runtime.auth.key }),
-        // WHY: after standby, Waiting toast can exit before paint; host crash-loop
-        // give-up must clear hub hold or ensureRunning never stops wanting a toast.
-        onGiveUp: () => {
-            try {
-                const fp = filesHubRef?.getFilesPromptState?.() ?? null;
-                if (fp && fp.kind === "accept") {
-                    console.warn(JSON.stringify({
-                        channel: "cwsp-files-hub",
-                        event: "files-prompt-toast-gave-up",
-                        localId,
-                        transferId: fp.transferId,
-                        note: "Keep files offer; toast crash-loop must not auto-decline"
-                    }));
-                    return;
-                }
-            } catch {
-                /* */
-            }
-            void hubPromptAction("dismiss").catch(() => undefined);
+        onExit: () => {
+            console.warn(
+                JSON.stringify({
+                    channel: "cwsp-clipboard-prompt-host",
+                    event: "window-exit-notice",
+                    localId
+                })
+            );
         }
     });
-    stopPromptToast = () => {
-        try {
-            promptHost.stop();
-        } catch {
-            /* */
-        }
-    };
+    // Spawn once and keep it alive — the window hides itself when there is no prompt.
+    promptHost.ensureRunning();
 
     // WHY: tray Quit / app.exit must not leave detached Node control hosts.
     // Default = exit when Neutralino.exe (CWSP_NL_PID) is gone (parity with Linux).
@@ -840,11 +824,6 @@ export async function main(): Promise<void> {
                 const nlAlive = isPidAlive(nlPid);
                 if (nlAlive === false) {
                     if (!keepWithoutNeutralino) {
-                        try {
-                            promptHost.dispose();
-                        } catch {
-                            /* ignore */
-                        }
                         if (parentWatch) clearInterval(parentWatch);
                         clearBackendPidFile(packageRoot);
                         console.warn(
@@ -888,11 +867,6 @@ export async function main(): Promise<void> {
             }
             // COMPAT: older extNode that did not pass CWSP_NL_PID.
             if (parentPid > 0 && isPidAlive(parentPid) === false) {
-                try {
-                    promptHost.dispose();
-                } catch {
-                    /* ignore */
-                }
                 if (parentWatch) clearInterval(parentWatch);
                 clearBackendPidFile(packageRoot);
                 console.warn(
@@ -920,7 +894,7 @@ export async function main(): Promise<void> {
             /* ignore */
         }
         try {
-            promptHost.dispose();
+            promptHost.stop();
         } catch {
             /* ignore */
         }
@@ -986,49 +960,31 @@ export async function main(): Promise<void> {
                   readFileDropList: () => clipboard.readFileDropList(),
                   ingest: (packet) => protocol.ingest(packet)
               },
-              // WHY: Neutralino second-process toast abandoned — WinForms PS1 polls control HTTP.
-              // INVARIANT: on null use release() not stop() — hard-kill + spawn cooldown
-              // previously blocked the next toast for text and images.
+              // WHY: the WebView polls /service/clipboard-prompt itself (Document PiP /
+              // overlay) — there is no toast process to spawn, release or crash-loop.
+              // INVARIANT: Silent Mode must be enforced in hubPromptGet, not here —
+              // a polling client would otherwise still surface the prompt.
               onPromptUpdate: (state) => {
                   try {
                       upsertClipboardPromptHistory(packageRoot, state);
                   } catch {
-                      /* history must not break toast */
+                      /* history must not break prompt */
                   }
-                  // WHY: Silent Mode — History still records; toast/popup stays down.
-                  if (readSilentMode(packageRoot)) {
-                      if (state) {
-                          console.log(JSON.stringify({
-                              channel: "cwsp-clipboard-hub",
-                              event: "prompt-update-silent",
-                              localId,
-                              kind: state.kind,
-                              mode: state.mode,
-                              len: state.textLength,
-                              hasImage: state.hasImage
-                          }));
-                      }
-                      try {
-                          promptHost.release();
-                      } catch {
-                          /* */
-                      }
-                      return;
-                  }
-                  if (state) {
+                  if (!state) return;
+                  try {
                       promptHost.ensureRunning();
-                      console.log(JSON.stringify({
-                          channel: "cwsp-clipboard-hub",
-                          event: "prompt-update",
-                          localId,
-                          kind: state.kind,
-                          mode: state.mode,
-                          len: state.textLength,
-                          hasImage: state.hasImage
-                      }));
-                  } else {
-                      promptHost.release();
+                  } catch {
+                      /* window host must not break hub */
                   }
+                  console.log(JSON.stringify({
+                      channel: "cwsp-clipboard-hub",
+                      event: readSilentMode(packageRoot) ? "prompt-update-silent" : "prompt-update",
+                      localId,
+                      kind: state.kind,
+                      mode: state.mode,
+                      len: state.textLength,
+                      hasImage: state.hasImage
+                  }));
               },
               // WHY: divert local clipboard file-drops to files-hub (Explorer "Copy").
               // INVARIANT: files must never go through clipboard:update.
@@ -1263,7 +1219,11 @@ export async function main(): Promise<void> {
             }
             return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
         };
-        hubPromptGet = () => {
+        const resolvePromptState = (): Record<string, unknown> | null => {
+            // WHY: the prompt UI is a polling client (standalone window / overlay),
+            // so Silent Mode has to be enforced here. History still records; the
+            // client just never receives a state.
+            if (readSilentMode(packageRoot)) return null;
             const fp = filesHubRef?.getFilesPromptState?.() ?? null;
             if (fp && fp.kind === "accept") {
                 const preview =
@@ -1349,6 +1309,13 @@ export async function main(): Promise<void> {
             filesPromptExpiresAt = 0;
             return clipboardHub.getPromptState() as unknown as Record<string, unknown> | null;
         };
+        hubPromptGet = () => {
+            const state = resolvePromptState();
+            // WHY: the main window only falls back to its in-page overlay when the
+            // standalone prompt window is NOT running, so the two UIs never show the
+            // same prompt twice. The prompt window itself ignores this field.
+            return state ? { ...state, hostRunning: promptHost.running } : null;
+        };
         hubShareRetained = (input) => clipboardHub.shareRetained(input);
         hubPromptAction = async (action) => {
             const fp = filesHubRef?.getFilesPromptState?.() ?? null;
@@ -1433,11 +1400,6 @@ export async function main(): Promise<void> {
                     } catch {
                         /* */
                     }
-                    try {
-                        promptHost.release();
-                    } catch {
-                        /* */
-                    }
                     return true;
                 }
                 return false;
@@ -1464,11 +1426,6 @@ export async function main(): Promise<void> {
                 if (action === "dismiss") {
                     try {
                         await filesHubRef.declineIncomingOffer(fp.transferId);
-                    } catch {
-                        /* */
-                    }
-                    try {
-                        promptHost.release();
                     } catch {
                         /* */
                     }
@@ -1818,6 +1775,11 @@ export async function main(): Promise<void> {
             },
             onFilesPromptUpdate: (state: FilesPromptState | null) => {
                 try {
+                    promptHost.ensureRunning();
+                } catch {
+                    /* window host must not break files hub */
+                }
+                try {
                     const progress =
                         state?.transferId && filesHubRef
                             ? filesHubRef.getSession(state.transferId)?.progress ?? null
@@ -1827,24 +1789,10 @@ export async function main(): Promise<void> {
                     /* history must not break toast */
                 }
                 // WHY: Cap→desk Ask Accept must surface the same clipboard-prompt
-                // toast (Accept/Decline). Balloon alone had no Accept action.
+                // UI (Accept/Decline). Balloon alone had no Accept action.
                 const kind = state?.kind ?? null;
                 if (kind === "accept" || kind === "ready") {
                     filesPromptExpiresAt = Date.now() + (kind === "ready" ? 90_000 : 120_000);
-                    const bumpToast = () => {
-                        // WHY: Silent Mode keeps files prompts in History only.
-                        if (readSilentMode(packageRoot)) return;
-                        try {
-                            promptHost.ensureRunning();
-                        } catch {
-                            /* */
-                        }
-                    };
-                    bumpToast();
-                    if (kind === "accept") {
-                        setTimeout(bumpToast, 1_500);
-                        setTimeout(bumpToast, 4_000);
-                    }
                     console.log(JSON.stringify({
                         channel: "cwsp-files-hub",
                         event: "files-prompt-update",
@@ -1880,12 +1828,6 @@ export async function main(): Promise<void> {
                 }
                 if (kind == null) {
                     filesPromptExpiresAt = 0;
-                    try {
-                        // WHY: only release when no clipboard hold is active.
-                        if (!clipboardHub.getPromptState()) promptHost.release();
-                    } catch {
-                        /* */
-                    }
                 }
                 console.log(JSON.stringify({
                     channel: "cwsp-files-hub",
@@ -2015,6 +1957,19 @@ const isDirectRun =
         process.argv[1].endsWith("\\windows\\index.js"));
 
 if (isDirectRun) {
+    // WHY: a background timer's unhandled rejection used to kill the backend, which
+    // takes the control RPC (:29110) down and makes the WebView lose /service/config.
+    // Keep serving and log loudly instead of exiting.
+    process.on("unhandledRejection", (reason: unknown) => {
+        console.error(
+            JSON.stringify({
+                channel: "cwsp-backend",
+                event: "unhandled-rejection",
+                platform: "windows",
+                reason: reason instanceof Error ? reason.message : String(reason)
+            })
+        );
+    });
     void main().catch((error: unknown) => {
         console.error("[CWSP Neutralino/windows] backend failed", error);
         process.exitCode = 1;

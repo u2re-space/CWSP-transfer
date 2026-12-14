@@ -6,85 +6,88 @@ import test from "node:test";
 const root = path.resolve(import.meta.dirname, "..");
 const read = (relativePath) => fs.readFileSync(path.join(root, relativePath), "utf8");
 
-const ps1 = read("resources/clipboard-prompt/prompt-toast.ps1");
-const popup = read("resources/clipboard-prompt/popup.js");
-const build = read("scripts/build-neutralino.mjs");
-const host = read("src/backend/node/shared/neutralino/clipboard-prompt-host.ts");
+const ui = read("src/frontend/web/neutralino/web/clipboard-prompt/prompt-ui.ts");
+const controller = read("src/frontend/web/neutralino/web/clipboard-prompt/prompt-controller.ts");
+const transport = read("src/frontend/web/neutralino/web/clipboard-prompt/prompt-transport.ts");
 
-test("toast stays visible Form+ShowDialog; focus is yielded, not NOACTIVATE-styled", () => {
-    // HARD RULE: WS_EX_NOACTIVATE / Form.ShowWithoutActivation make the toast vanish on desk.
-    assert.match(ps1, /\$form = New-Object System\.Windows\.Forms\.Form/);
-    assert.match(ps1, /\$form\.ShowDialog\(\)/);
-    assert.match(ps1, /RaiseTopMostNoActivate/);
-    assert.match(ps1, /SWP_NOACTIVATE/);
-    assert.match(ps1, /CaptureForeground/);
-    assert.match(ps1, /YieldKeyboardFocus/);
-    assert.match(ps1, /Yield-ToastKeyboardFocus/);
-    assert.match(ps1, /Schedule-ToastKeyboardYield/);
-    assert.match(ps1, /IsForeground/);
-    assert.match(ps1, /TabStop\s*=\s*\$false/);
-    // WHY: sync Yield during Activated collapsed ShowDialog — deferred BeginInvoke only.
-    const activatedBlock = (ps1.match(/\$form\.Add_Activated\(\{[\s\S]*?\}\)/) || [])[0] || "";
-    assert.match(activatedBlock, /Schedule-ToastKeyboardYield/);
-    assert.doesNotMatch(activatedBlock, /Yield-ToastKeyboardFocus/);
-    const shownBlock = (ps1.match(/\$form\.Add_Shown\(\{[\s\S]*?\}\)/) || [])[0] || "";
-    assert.match(shownBlock, /Schedule-ToastKeyboardYield/);
-    assert.doesNotMatch(shownBlock, /Yield-ToastKeyboardFocus/);
-    // INVARIANT: yield only when toast owns foreground (do not yank a third app).
-    assert.match(ps1, /if \(current != toastHandle\)/);
-    // WHY: SWP_SHOWWINDOW on RaiseTopMost can re-activate — keep it out of SetWindowPos flags.
-    const raiseBlock = (ps1.match(/RaiseTopMostNoActivate[\s\S]*?\n\s*\}/) || [])[0] || "";
-    assert.doesNotMatch(raiseBlock, /SWP_SHOWWINDOW/);
-    assert.doesNotMatch(ps1, /private const uint SWP_SHOWWINDOW/);
-    // COMPAT: PS 5.1 CodeDom is C#5 — discard outs in calls break toast spawn.
-    assert.match(ps1, /out ignoredPid/);
-    assert.doesNotMatch(ps1, /GetWindowThreadProcessId\([^)]*out\s+_/);
-    // Comments may name the forbidden patterns; code must not implement them.
-    assert.doesNotMatch(ps1, /New-Object\s+CwspNonActivatingForm/);
-    assert.doesNotMatch(ps1, /class\s+CwspNonActivatingForm/);
-    assert.doesNotMatch(ps1, /private const int WS_EX_NOACTIVATE/);
-    assert.doesNotMatch(ps1, /cp\.ExStyle\s*\|=/);
-    assert.doesNotMatch(ps1, /protected override bool ShowWithoutActivation/);
-    assert.doesNotMatch(ps1, /\$form\.Show\(\)/);
-    assert.doesNotMatch(ps1, /Application\]::Run\(\)/);
-    assert.doesNotMatch(ps1, /\$form\.Activate\(\)/);
-    assert.doesNotMatch(ps1, /\$form\.BringToFront\(\)/);
-    // WHY: Waiting empty polls must not POST dismiss (race killed hub holds).
-    assert.match(ps1, /never painted — exit quietly WITHOUT POST dismiss/i);
-    // WHY: desk system proxy made Invoke-RestMethod hang on loopback.
-    assert.match(ps1, /HttpWebRequest/);
-    assert.match(ps1, /Proxy\s*=\s*\$null/);
-    // WHY: per-tick Yield raced mouse-down and made Share/Dismiss unclickable.
-    const tickBlock = (ps1.match(/\$timer\.Add_Tick\(\{[\s\S]*?\n\}\)/) || [])[0] || "";
-    assert.doesNotMatch(tickBlock, /Yield-ToastKeyboardFocus/);
+const windows = read("src/backend/node/windows/index.ts");
+const linux = read("src/backend/node/linux/index.ts");
+
+test("prompt UI builds into an arbitrary document, never the global one", () => {
+    // INVARIANT: a Document PiP window has its own document and an empty <head>.
+    assert.doesNotMatch(ui, /\bdocument\.createElement\b/);
+    assert.doesNotMatch(ui, /\bdocument\.body\b/);
+    assert.match(ui, /doc\.createElement/);
+    assert.match(ui, /doc\.body\.append/);
+    // INVARIANT: the stylesheet is injected, not linked — PiP does not inherit bundle CSS.
+    assert.match(ui, /injectStyle\(doc\)/);
+    assert.match(ui, /doc\.head\.appendChild/);
 });
 
-test("passive browser popup never requests focus and can re-show after a failed show", () => {
-    assert.doesNotMatch(popup, /Neutralino\.window\.focus\s*\(/);
-    assert.match(popup, /popupVisible/);
-    // INVARIANT: must not early-return before show() when popupVisible is already true.
-    assert.doesNotMatch(popup, /if\s*\(\s*popupVisible\s*\)\s*return/);
+test("prompt never steals focus", () => {
+    // HARD RULE: the old toast vanished on desk when it activated; the overlay must
+    // not yank focus either — show the window, never focus it.
+    assert.doesNotMatch(controller, /Neutralino[\s\S]{0,80}\.focus\s*\(/);
+    assert.doesNotMatch(ui, /\.focus\s*\(/);
+    assert.match(controller, /win\.show\(\)/);
 });
 
-test("toast host keeps interactive desktop (no windowsHide CREATE_NO_WINDOW)", () => {
-    assert.match(host, /"-WindowStyle"[\s\S]*?"Hidden"/);
-    assert.match(host, /windowsHide:\s*false/);
-    // INVARIANT: powershell toast spawn must not use CREATE_NO_WINDOW.
-    const spawnBlock = host.slice(host.indexOf("const spawnToast"), host.indexOf("const ensureRunning"));
-    assert.match(spawnBlock, /windowsHide:\s*false/);
-    assert.doesNotMatch(spawnBlock, /windowsHide:\s*true/);
-    // WHY: give-up must not permanently kill popups — reset on new hold.
-    assert.match(host, /crash-loop-reset/);
-    assert.match(host, /ensure-after-giveup|ensure-new-hold/);
-    assert.match(host, /never spawn a second Neutralino/i);
+test("Document PiP is only opened from a user gesture", () => {
+    // INVARIANT: requestWindow() throws NotAllowedError without transient activation,
+    // so it must be reachable only through the overlay's click handler.
+    const openPip = controller.slice(
+        controller.indexOf("async function openPip"),
+        controller.indexOf("return {\n        start()")
+    );
+    assert.match(openPip, /requestWindow\(/);
+    assert.match(ui, /onRequestPip\(\)/);
+    // The only caller of openPip() from the UI is the click handler.
+    assert.match(controller, /onRequestPip: \(\) => void openPip\(\)/);
+    // A rejected requestWindow must not take the overlay down.
+    assert.match(openPip, /requestWindow rejected/);
+    assert.match(openPip, /return false;/);
+});
+
+test("the prompt keeps one surface at a time and falls back to the overlay", () => {
+    assert.match(controller, /overlaySurface\?\.dispose\(\)/);
+    assert.match(controller, /pipSurface\?\.dispose\(\);\s*pipSurface = null;/);
+    assert.match(controller, /pagehide/);
+    // INVARIANT: the overlay is created lazily, so a PiP-only session never builds one.
+    assert.match(controller, /overlaySurface \?\?= createPromptSurface\(document, "overlay"/);
+});
+
+test("an acted-on prompt is never resurrected", () => {
+    assert.match(controller, /dismissedFingerprint/);
+    assert.match(controller, /fingerprint\(next\) === dismissedFingerprint/);
+    // WHY: open-file / open-folder keep the prompt usable for Copy / Dismiss.
+    assert.match(controller, /KEEP_OPEN/);
+    assert.match(controller, /"open-file",\s*"open-folder"/);
+});
+
+test("transport authenticates and never caches a dead control port", () => {
+    assert.match(transport, /"X-API-Key": current\.key/);
+    assert.match(transport, /127\.0\.0\.1/);
+    assert.match(transport, /cached = null/);
+    // SECURITY: only http(s) may reach os.open.
+    assert.ok(ui.includes("^https?:\\/\\/"), "extractExplicitUrl must anchor on http(s)");
+});
+
+test("Silent Mode is enforced server-side, because the client polls", () => {
+    // WHY: a spawned toast was suppressed by not spawning it; a polling WebView
+    // would still surface the prompt unless the RPC withholds the state.
+    assert.match(windows, /if \(readSilentMode\(packageRoot\)\) return null;/);
+    assert.match(linux, /if \(readSilentMode\(packageRoot\)\) return null;/);
 });
 
 test("tray SHOW remains the only generated explicit main-window focus", () => {
-    assert.match(build, /trayMenuItemClicked/);
-    assert.match(build, /id === ['"]SHOW['"]/);
-    assert.match(build, /ensureMainWindowVisible\(\{\s*focus:\s*true\s*\}\)/);
-    assert.match(build, /Neutralino\.window\.unminimize/);
-    assert.match(build, /Neutralino\.window\.focus\(\)/);
+    // WHY: the tray chrome is a generated resource, not the build script — assert
+    // against the file that actually owns it.
+    const chrome = read("resources/js/cwsp-window-chrome.js");
+    assert.match(chrome, /trayMenuItemClicked/);
+    assert.match(chrome, /id === ['"]SHOW['"]/);
+    assert.match(chrome, /ensureMainWindowVisible\(\{\s*focus:\s*true/);
+    assert.match(chrome, /Neutralino\.window\.unminimize/);
+    assert.match(chrome, /Neutralino\.window\.focus\(\)/);
 });
 
 test("main Neutralino config disables useSavedState (avoid iconic off-screen)", () => {

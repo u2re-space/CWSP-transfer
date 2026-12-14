@@ -36,6 +36,7 @@ import {
 import {
     createClipboardPromptHost,
     type ClipboardPromptHost,
+    type ClipboardPromptHostAuth,
     type ClipboardPromptHostOptions
 } from "./clipboard-prompt-host.ts";
 import {
@@ -80,6 +81,7 @@ export type {
     ClipboardPromptMode,
     ClipboardPromptAction,
     ClipboardPromptHost,
+    ClipboardPromptHostAuth,
     ClipboardPromptHostOptions,
     FilesHubFile,
     FilesHubIngressInput,

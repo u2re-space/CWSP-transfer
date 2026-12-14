@@ -1268,9 +1268,21 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
         const delay = Math.max(500, hold.expiresAt - Date.now());
         promptTimer = setTimeout(() => {
             // WHY: timeout fires inside the io chain so it cannot race with a concurrent apply/share.
+            // withIoLock throws on hold timeout by design — a timer callback must never let that
+            // reach the process as an unhandled rejection (it used to kill the backend and take
+            // :29110 down).
             void withIoLock(async () => {
                 if (!promptHold || promptHold.id !== hold.id) return;
                 await resolvePromptInternal("dismiss");
+            }).catch((error: unknown) => {
+                console.warn(
+                    JSON.stringify({
+                        channel: "cwsp-clipboard-hub",
+                        event: "prompt-timeout-failed",
+                        localId,
+                        error: error instanceof Error ? error.message : String(error)
+                    })
+                );
             });
         }, delay);
     };
@@ -2770,7 +2782,22 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
         lastTargets = resolveBroadcastTargets(settings, localId);
         const ms = resolvePollMs(settings, options.pollMs ?? DEFAULT_POLL_MS);
         pollTimer = setInterval(() => {
-            void tickPush();
+            // WHY: withIoLock throws on hold timeout BY DESIGN (it abandons the fn and
+            // releases the chain so the prompt RPC can recover). tickPush is a background
+            // timer — an unhandled rejection here killed the whole backend process, which
+            // took :29110 down and made the WebView lose /service/config, so Settings fell
+            // back to IndexedDB and looked like it had no data. A lock timeout must never
+            // take the control host down.
+            void tickPush().catch((error: unknown) => {
+                console.warn(
+                    JSON.stringify({
+                        channel: "cwsp-clipboard-hub",
+                        event: "tick-push-failed",
+                        localId,
+                        error: error instanceof Error ? error.message : String(error)
+                    })
+                );
+            });
         }, ms);
         // Do not flush immediately; wait for a real OS change after baseline.
     };

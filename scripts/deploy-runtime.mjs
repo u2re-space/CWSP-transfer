@@ -619,6 +619,10 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
         if (useWindowsPaths) {
             // WHY: --exclude alone is not enough on some MSYS rsync builds; Protect (P)
             // keeps operator tokens / auth / window state across --delete deploys.
+            // WHY .data/: it is APPLICATION STATE, not build output — silent-mode.json,
+            // cwsp-control-public-token.txt, cwsp-control-sessions.json (Control pairing),
+            // peer-endpoints.json, transfer-history + assets, files-hub staging. Without
+            // this every deploy silently destroyed the pairing, Silent Mode and history.
             baseArgs.push(
                 "--exclude",
                 "portable.config.json",
@@ -628,6 +632,14 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
                 ".config/",
                 "--exclude",
                 ".config/***",
+                "--exclude",
+                ".data/",
+                "--exclude",
+                ".data/***",
+                "--exclude",
+                "backend/node/.data/",
+                "--exclude",
+                "backend/node/.data/***",
                 "--exclude",
                 ".tmp/",
                 "--exclude",
@@ -642,6 +654,14 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
                 "P .config/",
                 "--filter",
                 "P .config/***",
+                "--filter",
+                "P .data/",
+                "--filter",
+                "P .data/***",
+                "--filter",
+                "P backend/node/.data/",
+                "--filter",
+                "P backend/node/.data/***",
                 "--filter",
                 "P .tmp/",
                 "--filter",

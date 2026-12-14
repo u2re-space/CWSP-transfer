@@ -1,16 +1,24 @@
 /*
  * Filename: clipboard-prompt-host.ts
- * FullPath: apps/CWSP-reborn/src/backend/node/shared/neutralino/clipboard-prompt-host.ts
- * Change date and time: 11.50.00_21.07.2026
- * Reason for changes: Resolve prompt-toast.ps1 from TEMP portable runtime
- *   (resources/ shipped inside sibling .tar.gz), not only host resources/.
- * Invariant: Toast UI is Node→powershell only; Neutralino WebView is unrelated.
+ * FullPath: apps/CWSP-transfer/src/backend/node/shared/neutralino/clipboard-prompt-host.ts
+ * Change date and time: 15.10.00_14.12.2026
+ * Reason for changes: Spawn the standalone clipboard-prompt Neutralino window
+ *   (borderless / transparent / always-on-top / skipTaskbar) instead of the removed
+ *   Win32 WinForms toast. A separate process survives minimizing the main window,
+ *   which neither the in-page overlay nor a Document PiP window does.
+ * FIND:cwsp-clipboard-prompt-window
+ * TAG:cwsp,clipboard,prompt,neutralino,window
+ *
+ * INVARIANT: one long-lived process. The window hides itself when there is no prompt,
+ * so nothing is spawned or killed per prompt — that is what made the old toast
+ * crash-loop.
+ * INVARIANT: never pass the control key on argv (it shows in the process list) — use
+ * the environment, which the page reads through Neutralino.os.getEnv.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 export type ClipboardPromptHostAuth = {
     port: number;
@@ -20,71 +28,49 @@ export type ClipboardPromptHostAuth = {
 export type ClipboardPromptHostOptions = {
     packageRoot: string;
     getAuth: () => ClipboardPromptHostAuth;
-    /**
-     * Called when host stops respawning (crash-loop / give-up) while a prompt
-     * was still wanted — hub must clear the hold so Waiting toasts stop.
-     */
-    onGiveUp?: () => void;
+    /** Called when the window process dies unexpectedly, so the hub can stop wanting it. */
+    onExit?: () => void;
 };
 
 export type ClipboardPromptHost = {
+    /** Spawn the window if it is not running. Safe to call on every prompt update. */
     ensureRunning: () => void;
-    /** Soft release — toast may drain empty polls; does not kill the process. */
-    release: () => void;
-    /** Hard stop — terminate toast (shutdown / dispose only). */
+    /** Hard stop — shutdown / dispose only. */
     stop: () => void;
     dispose: () => void;
+    readonly running: boolean;
 };
 
-const TOAST_FILE = "prompt-toast.ps1";
-/** Debounce crash-loop respawns only (not used after soft release). */
-const CRASH_RESPAWN_MS = 250;
-/** WHY: rapid exit+respawn while hold is open looks like infinite Share blink. */
-const RAPID_EXIT_BACKOFF_MS = 2_000;
-/**
- * WHY: Waiting-fail cycles are ~1.2s paint + 2s backoff ≈ 3s+. An 8s window never
- * reached CRASH_LOOP_MAX after standby → infinite Waiting toast storm.
- */
-const CRASH_LOOP_WINDOW_MS = 45_000;
-const CRASH_LOOP_MAX = 3;
-/** Toast that lived this long was interactive enough — clear crash history. */
-const HEALTHY_TOAST_MS = 4_000;
+const PROMPT_URL = "/clipboard-prompt/prompt.html";
+/** WHY: Cursor.exe steals :19875/:19876 on the desk, so the process uses --port=0. */
+const RESPAWN_DELAY_MS = 1_000;
 
-function resolveToastScript(packageRoot: string): string | null {
-    const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
-    // WHY: portable Neutralino unpacks resources/ under TEMP (CWSP_NL_RUNTIME_ROOT)
-    // while packageRoot stays the durable exe dir (.config / auth).
+function binaryName(): string {
+    if (process.platform === "win32") return "cwsp-neutralino-win_x64.exe";
+    if (process.platform === "darwin") {
+        return process.arch === "arm64" ? "cwsp-neutralino-mac_arm64" : "cwsp-neutralino-mac_x64";
+    }
+    return process.arch === "arm64" ? "cwsp-neutralino-linux_arm64" : "cwsp-neutralino-linux_x64";
+}
+
+/**
+ * The portable package unpacks resources/ under TEMP while packageRoot stays the
+ * durable exe dir, so both are probed — same shape as the removed toast resolver.
+ */
+function resolveCandidates(packageRoot: string, file: string): string[] {
     const runtimeRoot = String(
         process.env.CWSP_NL_RUNTIME_ROOT || process.env.CWSP_BACKEND_ROOT || ""
     ).trim();
 
-    const candidates = [
-        path.join(packageRoot, "resources", "clipboard-prompt", TOAST_FILE),
-        runtimeRoot
-            ? path.join(runtimeRoot, "resources", "clipboard-prompt", TOAST_FILE)
-            : "",
-        runtimeRoot
-            ? path.join(
-                  runtimeRoot,
-                  "backend",
-                  "node",
-                  "resources",
-                  "clipboard-prompt",
-                  TOAST_FILE
-              )
-            : "",
-        path.join(packageRoot, "backend", "node", "windows", TOAST_FILE),
-        // Deployed Node package often nests resources under backend/node.
-        path.join(packageRoot, "backend", "node", "resources", "clipboard-prompt", TOAST_FILE),
-        // This file lives in src/backend/node/shared/neutralino/.
-        path.resolve(
-            moduleDirectory,
-            "../../../../../resources/clipboard-prompt",
-            TOAST_FILE
-        )
+    return [
+        path.join(packageRoot, file),
+        runtimeRoot ? path.join(runtimeRoot, file) : "",
+        path.join(packageRoot, "..", file)
     ].filter(Boolean);
+}
 
-    return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
+function resolveExisting(packageRoot: string, file: string): string | null {
+    return resolveCandidates(packageRoot, file).find((candidate) => fs.existsSync(candidate)) ?? null;
 }
 
 function isRunning(child: ChildProcess | null): child is ChildProcess {
@@ -93,7 +79,6 @@ function isRunning(child: ChildProcess | null): child is ChildProcess {
 
 function terminate(child: ChildProcess | null): void {
     if (!child?.pid) return;
-
     try {
         if (process.platform === "win32") {
             spawn("taskkill.exe", ["/pid", String(child.pid), "/t", "/f"], {
@@ -102,7 +87,6 @@ function terminate(child: ChildProcess | null): void {
             });
             return;
         }
-
         child.kill("SIGTERM");
     } catch {
         // A child may have already exited between the state check and termination.
@@ -113,15 +97,9 @@ export function createClipboardPromptHost(
     options: ClipboardPromptHostOptions
 ): ClipboardPromptHost {
     let child: ChildProcess | null = null;
-    let activeAuthFingerprint = "";
-    /** WHY: while true, unexpected toast exit must respawn (hub still has a prompt). */
-    let wantRunning = false;
     let respawnTimer: ReturnType<typeof setTimeout> | null = null;
-    let crashTimestamps: number[] = [];
-    let lastSpawnAt = 0;
-    let lastExitAt = 0;
-    /** WHY: after give-up, next ensureRunning must be allowed (new clipboard hold). */
-    let gaveUp = false;
+    /** WHY: a stop() must not trigger the respawn path. */
+    let wantRunning = false;
 
     const clearRespawnTimer = (): void => {
         if (respawnTimer) {
@@ -130,195 +108,115 @@ export function createClipboardPromptHost(
         }
     };
 
-    const resetCrashLoop = (reason: string): void => {
-        if (crashTimestamps.length || gaveUp) {
-            console.log(
-                JSON.stringify({
-                    channel: "cwsp-clipboard-prompt-host",
-                    event: "crash-loop-reset",
-                    reason,
-                    previousCrashes: crashTimestamps.length,
-                    gaveUp
-                })
-            );
-        }
-        crashTimestamps = [];
-        gaveUp = false;
-    };
+    const spawnWindow = (): void => {
+        if (!wantRunning || isRunning(child)) return;
 
-    const stop = (): void => {
-        wantRunning = false;
-        clearRespawnTimer();
-        const previousChild = child;
-        child = null;
-        activeAuthFingerprint = "";
-        terminate(previousChild);
-    };
-
-    const release = (): void => {
-        // Soft: hub cleared prompt — let toast self-close on empty GET polls.
-        // WHY: hard kill + cooldown previously blocked the next ensureRunning.
-        wantRunning = false;
-        clearRespawnTimer();
-        // WHY: successful hub clear means the next prompt is a new cycle.
-        if (isRunning(child) && lastSpawnAt > 0 && Date.now() - lastSpawnAt >= HEALTHY_TOAST_MS) {
-            resetCrashLoop("release-healthy");
-        }
-    };
-
-    const spawnToast = (): void => {
-        if (process.platform !== "win32") {
-            return;
-        }
-        if (!wantRunning) {
-            return;
-        }
-        if (isRunning(child)) {
-            return;
-        }
-
-        const auth = options.getAuth();
-        const fingerprint = `${auth.port}:${auth.key}`;
-        const script = resolveToastScript(options.packageRoot);
-        if (!script) {
+        const exe = resolveExisting(options.packageRoot, binaryName());
+        if (!exe) {
             console.warn(
                 JSON.stringify({
                     channel: "cwsp-clipboard-prompt-host",
                     event: "spawn-skip",
-                    reason: "toast-script-missing",
+                    reason: "binary-missing",
                     packageRoot: options.packageRoot
                 })
             );
             return;
         }
 
-        // Crash-loop guard: too many exits in a short window → stop respawning.
-        const now = Date.now();
-        crashTimestamps = crashTimestamps.filter((t) => now - t < CRASH_LOOP_WINDOW_MS);
-        if (crashTimestamps.length >= CRASH_LOOP_MAX) {
-            console.warn(
-                JSON.stringify({
-                    channel: "cwsp-clipboard-prompt-host",
-                    event: "spawn-skip",
-                    reason: "crash-loop",
-                    crashes: crashTimestamps.length
-                })
-            );
-            wantRunning = false;
-            gaveUp = true;
-            clearRespawnTimer();
-            // WHY: leave hub hold → toast keeps Getting "Waiting" forever on next ensure.
-            try {
-                options.onGiveUp?.();
-            } catch {
-                /* hub clear must not throw host */
-            }
-            return;
-        }
-
-        const previousChild = child;
-        child = null;
-        terminate(previousChild);
-
+        const auth = options.getAuth();
         try {
-            lastSpawnAt = Date.now();
-            // WHY: windowsHide→CREATE_NO_WINDOW breaks WinForms ShowDialog
-            // (UserInteractive=false). -WindowStyle Hidden keeps an interactive
-            // desktop session without a visible console.
-            const spawnedChild = spawn(
-                "powershell.exe",
+            const spawned = spawn(
+                exe,
+                // WHY no --config-file: settings.cpp loads it via resources::getFile(),
+                // i.e. FROM resources.neu — a filesystem path never resolves there, the
+                // load fails with NE_CF_UNBLDCF and the process silently falls back to
+                // framework defaults (title "Neutralinojs", native frame, 800x600).
+                // Every window flag below is an applyConfigOverride() JSON patch instead,
+                // applied on top of whatever config the bundle does contain.
                 [
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-STA",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-File",
-                    script,
-                    "-ControlPort",
-                    String(auth.port),
-                    "-ControlKey",
-                    auth.key
+                    "--mode=window",
+                    `--url=${PROMPT_URL}`,
+                    // WHY: the main app holds :19874 — 0 makes the framework pick a free port.
+                    "--port=0",
+                    // WHY: a second extNode would spawn a second Node backend.
+                    "--enable-extensions=false",
+                    // WHY: both processes share NL_PATH/.tmp — the prompt must not clobber
+                    // the main app's auth_info.json or neutralinojs.log.
+                    "--export-auth-info=false",
+                    "--logging-write-to-log-file=false",
+                    "--window-title=CWSP Clipboard",
+                    "--window-width=360",
+                    "--window-height=220",
+                    "--window-min-width=320",
+                    "--window-min-height=180",
+                    "--window-max-width=480",
+                    "--window-max-height=320",
+                    "--window-center=false",
+                    "--window-borderless=true",
+                    "--window-transparent=true",
+                    "--window-always-on-top=true",
+                    "--window-skip-taskbar=true",
+                    "--window-resizable=false",
+                    "--window-maximizable=false",
+                    "--window-maximize=false",
+                    "--window-full-screen=false",
+                    "--window-enable-inspector=false",
+                    "--window-use-saved-state=false",
+                    "--window-exit-process-on-close=true"
                 ],
                 {
                     cwd: options.packageRoot,
                     detached: false,
                     stdio: ["ignore", "ignore", "pipe"],
-                    windowsHide: false,
+                    // WHY: the binary is a GUI-subsystem app, so CREATE_NO_WINDOW is safe
+                    // here — the old WinForms toast could not use it.
+                    windowsHide: true,
                     env: {
                         ...process.env,
                         CWSP_CONTROL_PORT: String(auth.port),
-                        CWSP_CONTROL_KEY: auth.key,
-                        CWSP_CLIPBOARD_PROMPT: "1"
+                        CWSP_CONTROL_KEY: auth.key
                     }
                 }
             );
 
-            child = spawnedChild;
-            activeAuthFingerprint = fingerprint;
+            child = spawned;
 
-            // WHY: surface toast stderr (Add-Type / ShowDialog) into backend logs.
-            let stderrBuf = "";
-            spawnedChild.stderr?.on("data", (chunk: Buffer | string) => {
-                stderrBuf += String(chunk);
-                if (stderrBuf.length > 4_000) {
-                    stderrBuf = stderrBuf.slice(-4_000);
-                }
+            let stderr = "";
+            spawned.stderr?.on("data", (chunk: Buffer | string) => {
+                stderr += String(chunk);
+                if (stderr.length > 4_000) stderr = stderr.slice(-4_000);
             });
 
-            spawnedChild.once("exit", (code, signal) => {
-                if (child === spawnedChild) {
-                    child = null;
-                    activeAuthFingerprint = "";
-                }
-                const livedMs =
-                    lastSpawnAt > 0 ? Date.now() - lastSpawnAt : 0;
-                // WHY: only unexpected exits (hub still wants toast) count toward crash-loop.
-                const unexpected = wantRunning;
-                if (unexpected) {
-                    // Healthy paint (user saw toast) should not permanently poison the loop.
-                    if (livedMs >= HEALTHY_TOAST_MS) {
-                        resetCrashLoop("healthy-lifetime");
-                    } else {
-                        crashTimestamps.push(Date.now());
-                    }
-                }
-                const stderrTail = stderrBuf.trim().slice(-800);
+            spawned.once("exit", (code, signal) => {
+                if (child === spawned) child = null;
+                const tail = stderr.trim().slice(-600);
                 console.log(
                     JSON.stringify({
                         channel: "cwsp-clipboard-prompt-host",
-                        event: "toast-exit",
+                        event: "window-exit",
                         code,
                         signal,
                         wantRunning,
-                        unexpected,
-                        livedMs,
-                        ...(stderrTail ? { stderr: stderrTail } : {})
+                        ...(tail ? { stderr: tail } : {})
                     })
                 );
-                // WHY: toast died while hub still wants a prompt (crash / Alt-F4).
                 if (wantRunning) {
-                    lastExitAt = Date.now();
-                    const delay =
-                        livedMs < 1_500
-                            ? Math.max(CRASH_RESPAWN_MS, RAPID_EXIT_BACKOFF_MS)
-                            : CRASH_RESPAWN_MS;
                     clearRespawnTimer();
                     respawnTimer = setTimeout(() => {
                         respawnTimer = null;
-                        spawnToast();
-                    }, delay);
+                        spawnWindow();
+                    }, RESPAWN_DELAY_MS);
+                }
+                try {
+                    options.onExit?.();
+                } catch {
+                    /* hub clear must not throw host */
                 }
             });
 
-            spawnedChild.once("error", (error) => {
-                if (child === spawnedChild) {
-                    child = null;
-                    activeAuthFingerprint = "";
-                }
-
+            spawned.once("error", (error) => {
+                if (child === spawned) child = null;
                 console.warn(
                     JSON.stringify({
                         channel: "cwsp-clipboard-prompt-host",
@@ -326,29 +224,20 @@ export function createClipboardPromptHost(
                         error: error.message
                     })
                 );
-                if (wantRunning) {
-                    clearRespawnTimer();
-                    respawnTimer = setTimeout(() => {
-                        respawnTimer = null;
-                        spawnToast();
-                    }, CRASH_RESPAWN_MS);
-                }
             });
 
             console.log(
                 JSON.stringify({
                     channel: "cwsp-clipboard-prompt-host",
-                    event: "spawned-winforms",
-                    pid: spawnedChild.pid,
-                    script,
+                    event: "spawned-window",
+                    pid: spawned.pid,
+                    exe,
                     controlPort: auth.port,
-                    note: "Node-owned toast (not Neutralino UI)"
+                    note: "window flags come from CLI overrides, not a config file"
                 })
             );
         } catch (error) {
             child = null;
-            activeAuthFingerprint = "";
-
             console.warn(
                 JSON.stringify({
                     channel: "cwsp-clipboard-prompt-host",
@@ -359,41 +248,25 @@ export function createClipboardPromptHost(
         }
     };
 
-    const ensureRunning = (): void => {
-        const wasWanted = wantRunning;
-        wantRunning = true;
+    const stop = (): void => {
+        wantRunning = false;
         clearRespawnTimer();
-        // WHY: reset only on a new hold (after release/give-up), not on every
-        // duplicate onPromptUpdate while a crash-loop is still counting.
-        if (gaveUp || !wasWanted) {
-            resetCrashLoop(gaveUp ? "ensure-after-giveup" : "ensure-new-hold");
-        }
-
-        if (process.platform !== "win32") {
-            return;
-        }
-
-        const auth = options.getAuth();
-        const fingerprint = `${auth.port}:${auth.key}`;
-
-        // Auth changed while toast alive — replace process.
-        if (isRunning(child) && activeAuthFingerprint !== fingerprint) {
-            terminate(child);
-            child = null;
-            activeAuthFingerprint = "";
-        }
-
-        if (isRunning(child)) {
-            return;
-        }
-
-        spawnToast();
+        const previous = child;
+        child = null;
+        terminate(previous);
     };
 
     return {
-        ensureRunning,
-        release,
+        ensureRunning() {
+            wantRunning = true;
+            if (isRunning(child)) return;
+            clearRespawnTimer();
+            spawnWindow();
+        },
         stop,
-        dispose: stop
+        dispose: stop,
+        get running() {
+            return isRunning(child);
+        }
     };
 }

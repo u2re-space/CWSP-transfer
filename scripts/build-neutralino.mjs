@@ -383,24 +383,16 @@ function copyDirectoryContents(sourceDir, destinationDir) {
 }
 
 /**
- * Stage loose toast/icons/js under package `resources/` for the portable .tar.gz.
+ * Stage loose icons/js under package `resources/` for the portable .tar.gz.
  *
- * WHY: main UI already lives in `resources.neu` (neu build). Loose `resources/` is
- * only needed by Node→PowerShell toast (`prompt-toast.ps1`). It cannot be read from
- * resources.neu via Neutralino.resources from the Node backend process — so it ships
- * in the sibling `.tar.gz` and is unpacked under %TEMP% with backend/extensions.
- * COMPAT: `--res-mode=directory` Neutralino popup path is legacy; toast is PS1 now.
+ * WHY: main UI already lives in `resources.neu` (neu build). The tray chrome and
+ * its icon fallbacks cannot be read from resources.neu via Neutralino.resources
+ * from the Node backend process — so they ship in the sibling `.tar.gz` and are
+ * unpacked under %TEMP% with backend/extensions.
+ * 2026-12-14: the clipboard-prompt toast resources are gone — the prompt UI is the
+ * WebView (Document PiP / overlay), so nothing here is prompt-related any more.
  */
-function stageClipboardPromptResources(destRoot) {
-    const srcPrompt = path.join(ROOT, "resources", "clipboard-prompt");
-    if (!fs.existsSync(srcPrompt)) {
-        console.warn("[build:neutralino] skip clipboard-prompt resources (missing)");
-        return;
-    }
-    const destPrompt = path.join(destRoot, "resources", "clipboard-prompt");
-    remove(destPrompt);
-    copyDirectoryContents(srcPrompt, destPrompt);
-
+function stageLooseResources(destRoot) {
     const jsSrc = path.join(ROOT, "resources", "js", "neutralino.js");
     if (fs.existsSync(jsSrc)) {
         const jsDestDir = path.join(destRoot, "resources", "js");
@@ -408,7 +400,7 @@ function stageClipboardPromptResources(destRoot) {
         copyFile(jsSrc, path.join(jsDestDir, "neutralino.js"));
     }
 
-    // Optional icons referenced by clipboard-prompt / filesystem tray fallbacks.
+    // Optional icons referenced by the filesystem tray fallbacks.
     for (const name of ["trayIcon.png", "appIcon.png", "appIcon.ico"]) {
         const iconSrc = path.join(ROOT, "resources", "icons", name);
         if (!fs.existsSync(iconSrc)) continue;
@@ -417,7 +409,7 @@ function stageClipboardPromptResources(destRoot) {
         copyFile(iconSrc, path.join(iconDestDir, name));
     }
 
-    console.log(`[build:neutralino] staged unpacked resources/clipboard-prompt → ${destRoot}`);
+    console.log(`[build:neutralino] staged unpacked resources/{js,icons} → ${destRoot}`);
 }
 
 function readBinaryName() {
@@ -1009,14 +1001,6 @@ function packageNodeBackend(packageRoot) {
     writePackagedBackendPackageJson(backendNodeDir);
     vendorNodeDeps(backendNodeDir);
 
-    // WHY: toast PS1 must travel with backend when host `resources/` is slimmed away.
-    const toastSrc = path.join(ROOT, "resources", "clipboard-prompt", "prompt-toast.ps1");
-    if (fs.existsSync(toastSrc)) {
-        const toastDestDir = path.join(backendNodeDir, "resources", "clipboard-prompt");
-        ensureDir(toastDestDir);
-        copyFile(toastSrc, path.join(toastDestDir, "prompt-toast.ps1"));
-    }
-
     fs.writeFileSync(
         path.join(packageRoot, "backend", "README.md"),
         [
@@ -1200,8 +1184,8 @@ function archiveNodeBackend(packageRoot, opts = {}) {
     }
 
     ensureConfigDir(packageRoot);
-    // Ensure toast/icons exist under package resources/ before archiving.
-    stageClipboardPromptResources(packageRoot);
+    // Ensure icons/js exist under package resources/ before archiving.
+    stageLooseResources(packageRoot);
 
     const base = resolveBackendArchiveBase(packageRoot);
     const archivePath = path.join(packageRoot, `${base}.tar.gz`);
@@ -1678,15 +1662,9 @@ function buildNeutralino(args) {
 
     // Package Node backend next to exe inside neu output (before publish/stage copies).
     packageNodeBackendPortable(binDir);
-
-    // Independent popup process config (no extensions) — hub spawns the same binary with this file.
-    const promptCfgSrc = path.join(ROOT, "clipboard-prompt.config.json");
-    if (fs.existsSync(promptCfgSrc)) {
-        fs.copyFileSync(promptCfgSrc, path.join(binDir, "clipboard-prompt.config.json"));
-        console.log("[build:neutralino] staged clipboard-prompt.config.json");
-    }
-    // Toast/icons go into the portable .tar.gz via packageNodeBackendPortable (above).
+    // Icons/js go into the portable .tar.gz via packageNodeBackendPortable (above).
     // resources.neu already holds the main UI bundle from `neu build`.
+
 
     const artifacts = listFiles(binDir);
     if (artifacts.length === 0) {
@@ -1731,12 +1709,8 @@ function stageNeutralino(stageRoot, platform) {
     ensureDir(stageRoot);
     copyDirectoryContents(binDir, stageRoot);
     // Refresh portable archive (.tar.gz = backend + extensions + loose resources) + .config.
-    // INVARIANT: do not re-stage unpacked resources/ afterward — toast lives in the archive.
+    // INVARIANT: do not re-stage unpacked resources/ afterward — icons/js live in the archive.
     packageNodeBackendPortable(stageRoot);
-    const promptCfg = path.join(ROOT, "clipboard-prompt.config.json");
-    if (fs.existsSync(promptCfg) && !fs.existsSync(path.join(stageRoot, "clipboard-prompt.config.json"))) {
-        copyFile(promptCfg, path.join(stageRoot, "clipboard-prompt.config.json"));
-    }
 
     if (platform === "web") return stageRoot;
 
@@ -1888,12 +1862,6 @@ function publishUnderBuildNeutralino(platform) {
     }
     console.log(`[build:neutralino] published app → ${appDir}`);
 
-    // Independent clipboard-prompt process config (no extensions).
-    const promptCfg = path.join(ROOT, "clipboard-prompt.config.json");
-    if (fs.existsSync(promptCfg)) {
-        copyFile(promptCfg, path.join(appDir, "clipboard-prompt.config.json"));
-    }
-    // Toast assets already inside sibling .tar.gz from packageNodeBackendPortable(binDir).
 
     if (platform === "windows" || platform === "linux") {
         const platDir = path.join(BUILD_ROOT, platform);
@@ -1921,16 +1889,12 @@ function publishUnderBuildNeutralino(platform) {
             "extensions",
             "backend",
             ".config",
-            "clipboard-prompt.config.json",
             "README.md",
             "run.cmd",
             "run.sh"
         ]) {
             const src = path.join(binDir, name);
             if (!fs.existsSync(src)) {
-                if (name === "clipboard-prompt.config.json" && fs.existsSync(promptCfg)) {
-                    copyFile(promptCfg, path.join(platDir, name));
-                }
                 continue;
             }
             const dest = path.join(platDir, name);
@@ -1958,8 +1922,8 @@ function publishUnderBuildNeutralino(platform) {
             slimHostExtNode(platDir);
         }
 
-        // INVARIANT: do not re-stage loose resources/ here — toast is inside .tar.gz;
-        // resources.neu already holds the UI. stageClipboardPromptResources would
+        // INVARIANT: do not re-stage loose resources/ here — icons/js are inside
+        // .tar.gz; resources.neu already holds the UI. stageLooseResources would
         // leave an unpacked resources/ tree beside a slim package.
 
         writeStageHelpers(platDir, platform);

@@ -875,7 +875,7 @@ export async function createNeutralinoControlServer(
                     }
                     const state = await options.onClipboardPromptGet();
                     // COMPAT: return BOTH `prompt` (canonical hub field) and `state`
-                    // (legacy consumers: popup.js + prompt-toast.ps1 read `data.state`).
+                    // (legacy alias — older clients read `data.state`).
                     // Same reference — one source of truth, two alias keys.
                     replyJson(200, { ok: true, prompt: state ?? null, state: state ?? null });
                     return;
