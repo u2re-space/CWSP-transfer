@@ -13,6 +13,8 @@
  * so the next prompt appears instantly.
  * INVARIANT: never call Neutralino.window.focus() — the old WinForms toast proved that
  * stealing focus makes it vanish on the desk.
+ * 2026-12-15: `domain: "files-send"` — outbound files are staged, not sent; this
+ * prompt is the send gate (Send? / Dismiss). See windows/index.ts resolvePromptState.
  * SECURITY: only http(s) URLs may reach Neutralino.os.open.
  */
 (function () {
@@ -113,8 +115,17 @@
       method: (init && init.method) || "GET",
       body: init && init.body
     }).then(function (res) {
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      return res;
+      if (res.ok) return res;
+      // WHY: control answers a failed action with { error } — "HTTP 500" alone tells
+      // the user nothing (e.g. no DST configured for a files send).
+      return res.text().then(function (raw) {
+        var message = "HTTP " + res.status;
+        try {
+          var parsed = JSON.parse(raw);
+          if (parsed && parsed.error) message = String(parsed.error);
+        } catch (_) {}
+        throw new Error(message);
+      });
     });
   }
 
@@ -180,7 +191,10 @@
       state.kind, state.mode, state.hasImage ? "1" : "0",
       state.textLength || 0, state.showErase ? "1" : "0", state.showUndo ? "1" : "0",
       state.dismissMs || 0, state.domain || "",
-      state.imageThumbDataUrl ? state.imageThumbDataUrl.length : 0
+      state.imageThumbDataUrl ? state.imageThumbDataUrl.length : 0,
+      // WHY: two different transfers can stage the same count/size — without the
+      // transferId a dismissed prompt would suppress the next one (and vice versa).
+      state.transferId || ""
     ].join("|");
   }
 
@@ -190,6 +204,12 @@
       out.push({ action: "open-file", label: "Open File", variant: "primary" });
       out.push({ action: "open-folder", label: "Open in Folder", variant: "primary" });
       if (state.mode === "ask" && !state.copied) out.push({ action: "accept", label: "Copy", variant: "primary" });
+      out.push({ action: "dismiss", label: "Dismiss", variant: "ghost" });
+      return out;
+    }
+    // WHY: outbound files are staged, not sent — the prompt is the only send gate.
+    if (state.domain === "files-send") {
+      out.push({ action: "share", label: "Send?", variant: "primary" });
       out.push({ action: "dismiss", label: "Dismiss", variant: "ghost" });
       return out;
     }

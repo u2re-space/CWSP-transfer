@@ -38,6 +38,18 @@ function isLikelyControlPort(port: unknown): port is number {
     return typeof port === "number" && Number.isFinite(port) && port > 1024 && port !== NEUTRALINO_PORT;
 }
 
+/** Prefer the control RPC's `{ error }` over a bare status code. */
+async function readErrorMessage(response: Response): Promise<string> {
+    const fallback = `HTTP ${response.status}`;
+    try {
+        const body = (await response.json()) as { error?: unknown } | null;
+        const message = String(body?.error ?? "").trim();
+        return message || fallback;
+    } catch {
+        return fallback;
+    }
+}
+
 function authFromGlobals(): ControlAuth | null {
     const g = globalThis as unknown as {
         __NEUTRALINO_AUTH__?: { port?: number; key?: string };
@@ -125,8 +137,10 @@ export function createPromptTransport(): PromptTransport {
             // The port/key changed under us (control fallback) — re-resolve next time.
             cached = null;
         }
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response;
+        if (response.ok) return response;
+        // WHY: control answers a failed action with `{ error }` — "HTTP 500" alone
+        // tells the user nothing (e.g. no DST configured for a files send).
+        throw new Error(await readErrorMessage(response));
     };
 
     return {

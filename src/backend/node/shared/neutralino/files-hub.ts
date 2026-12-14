@@ -177,6 +177,11 @@ export interface FilesHubSession {
     phase: FilesHubPhase;
     batchPlan: FilesPackerBatchPlan[];
     source: FilesIngressSource;
+    /**
+     * Destinations resolved from Settings at ingress. WHY: a `needDestinations`
+     * session has no confirmed destinations yet — the "Send?" prompt shows (and
+     * confirms) these instead of asking for an empty list.
+     */
     defaultDestinations: string[];
     openForShare: "manual" | "auto";
     /** Present only on `readyToOffer` (set by ingress auto-offer or confirmOffer). */
@@ -213,8 +218,12 @@ export interface FilesHubIngressInput {
 }
 
 export interface FilesHubOptions {
-    /** Root for per-transfer stage dirs. Defaults to `os.tmpdir()/cwsp-files`. */
-    stageRoot?: string;
+    /**
+     * Root for per-transfer stage dirs. Defaults to `os.tmpdir()/cwsp-files`.
+     * A resolver is read at EVERY ingress, so a Temp directory changed in Settings
+     * applies to the next transfer without recreating the hub.
+     */
+    stageRoot?: string | (() => string | undefined);
     /** Override id generator (defaults to `node:crypto.randomUUID`). */
     generateId?: () => string;
     /**
@@ -265,9 +274,10 @@ export interface FilesHubOptions {
     /**
      * Root for per-transfer inbound landing dirs. Defaults to
      * `os.tmpdir()/cwsp-files-in`. WHY: desktop has no SAF; we land batches
-     * into a temp dir the user can later move out of.
+     * into a temp dir the user can later move out of. A resolver is read at EVERY
+     * inbound offer, so a Dest directory changed in Settings applies immediately.
      */
-    landingRoot?: string;
+    landingRoot?: string | (() => string | undefined);
     /**
      * HTTP GET adapter — fetches each `batch.asset.url` into the landing dir
      * on Accept. WHY: the hub owns the accept flow but not the transport; the
@@ -342,7 +352,7 @@ export interface FilesPromptState {
     kind: FilesPromptKind;
     fileCount: number;
     totalBytes: number;
-    /** Destinations (seeded on readyToOffer; empty on need-destinations). */
+    /** Destinations (confirmed on readyToOffer; Settings defaults on need-destinations). */
     destinations: string[];
     /** Present when the last action errored (e.g. blob PUT failed for a large batch). */
     error?: string;
@@ -475,8 +485,18 @@ function filterWildcards(dests: string[]): string[] {
 }
 
 export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
-    const stageRoot = options.stageRoot ?? path.join(os.tmpdir(), "cwsp-files");
-    const landingRoot = options.landingRoot ?? path.join(os.tmpdir(), "cwsp-files-in");
+    // WHY resolvers: Temp / Dest come from Settings and can change while the backend
+    // runs — resolving per operation applies them without recreating the hub.
+    const stageRoot = (): string => {
+        const configured =
+            typeof options.stageRoot === "function" ? options.stageRoot() : options.stageRoot;
+        return configured || path.join(os.tmpdir(), "cwsp-files");
+    };
+    const landingRoot = (): string => {
+        const configured =
+            typeof options.landingRoot === "function" ? options.landingRoot() : options.landingRoot;
+        return configured || path.join(os.tmpdir(), "cwsp-files-in");
+    };
     const generateId = options.generateId ?? (() => randomUUID());
     const sendPacket = options.sendPacket;
     const putBlob = options.putBlob;
@@ -571,7 +591,10 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
             kind,
             fileCount: session.files.length,
             totalBytes,
-            destinations: session.destinations ?? [],
+            // WHY: on `need-destinations` nothing is confirmed yet — surface the
+            // Settings-resolved defaults so the "Send?" prompt can show them and
+            // the shell can confirm the offer with exactly what the user sees.
+            destinations: session.destinations ?? session.defaultDestinations ?? [],
             ...(error ? { error } : {}),
         };
     }
@@ -799,7 +822,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
     function resumePaths(transferId: string, batch: BatchLike): { part: string; sidecar: string } {
         const declaredHash = String(batch.asset.hash || "").trim().toLowerCase();
         const key = sha256Hex(Buffer.from(declaredHash || `${transferId}:${batch.batchId}`));
-        const dir = path.join(landingRoot, RESUME_DIR_NAME);
+        const dir = path.join(landingRoot(), RESUME_DIR_NAME);
         return { part: path.join(dir, `${key}.part`), sidecar: path.join(dir, `${key}.json`) };
     }
 
@@ -811,7 +834,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
     /** Best-effort TTL sweep so abandoned parts cannot fill the disk. */
     async function gcResumeDir(): Promise<void> {
         try {
-            const dir = path.join(landingRoot, RESUME_DIR_NAME);
+            const dir = path.join(landingRoot(), RESUME_DIR_NAME);
             const { readdir } = await import("node:fs/promises");
             const now = Date.now();
             for (const entry of await readdir(dir)) {
@@ -1499,7 +1522,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
             // Soft no-op: stub session so callers that expect a return value
             // don't throw; phase cancel prevents auto-offer / toast storms.
             const transferId = generateId();
-            const stageDir = path.join(stageRoot, transferId);
+            const stageDir = path.join(stageRoot(), transferId);
             const stub: FilesHubSession = {
                 transferId,
                 stageDir,
@@ -1516,7 +1539,7 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
         }
 
         const transferId = generateId();
-        const stageDir = path.join(stageRoot, transferId);
+        const stageDir = path.join(stageRoot(), transferId);
         // WHY: create the per-transfer dir up front so copyFile targets exist.
         await mkdir(stageDir, { recursive: true });
 
@@ -1780,12 +1803,12 @@ export function createFilesHub(options: FilesHubOptions = {}): FilesHubRuntime {
             }));
             return;
         }
-        const landingDir = path.join(landingRoot, sanitizeTransferIdSegment(offer.transferId, generateId));
+        const landingDir = path.join(landingRoot(), sanitizeTransferIdSegment(offer.transferId, generateId));
         // SECURITY: defense-in-depth — verify the resolved landing dir stays
         // under landingRoot (handles symlinked roots or a basename that still
         // resolves outside). A malformed transferId that escapes is dropped
         // silently rather than written outside landingRoot.
-        const landingRel = path.relative(landingRoot, landingDir);
+        const landingRel = path.relative(landingRoot(), landingDir);
         if (landingRel.startsWith("..") || path.isAbsolute(landingRel)) {
             return;
         }

@@ -493,6 +493,113 @@ test("ingressLocalPaths emits open-for-share prompt on staging", async () => {
     await rm(root, { recursive: true, force: true });
 });
 
+test("need-destinations prompt carries the Settings destinations for the Send? gate", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
+    const src = join(root, "a.txt");
+    await writeFile(src, "hello");
+    const hub = createFilesHub({ stageRoot: join(root, "stage") });
+    const session = await hub.ingressLocalPaths({
+        source: "picker",
+        paths: [src],
+        defaultDestinations: ["L-196", "L-210"],
+        // WHY manual: nothing is offered until the prompt is confirmed, so the
+        // prompt must expose what the confirmation would send to.
+        openForShare: "manual",
+    });
+    assert.equal(session.phase, "needDestinations");
+    const prompt = hub.getFilesPromptState();
+    assert.equal(prompt?.kind, "need-destinations");
+    assert.deepEqual(prompt?.destinations, ["L-196", "L-210"]);
+    await hub.cancel(session.transferId);
+    await rm(root, { recursive: true, force: true });
+});
+
+test("stageRoot resolver applies a Temp directory changed after hub creation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
+    const src = join(root, "a.txt");
+    await writeFile(src, "hello");
+    // WHY: the PWA can save Settings while the backend keeps running — the next
+    // transfer must follow the new Temp without recreating the hub.
+    let current = join(root, "temp-a");
+    const hub = createFilesHub({ stageRoot: () => current });
+
+    const first = await hub.ingressLocalPaths({
+        source: "picker",
+        paths: [src],
+        defaultDestinations: [],
+        openForShare: "manual",
+    });
+    assert.ok(first.stageDir.startsWith(join(root, "temp-a")));
+
+    current = join(root, "temp-b");
+    const second = await hub.ingressLocalPaths({
+        source: "picker",
+        paths: [src],
+        defaultDestinations: [],
+        openForShare: "manual",
+    });
+    assert.ok(
+        second.stageDir.startsWith(join(root, "temp-b")),
+        `second stage must follow the new Temp root, got ${second.stageDir}`
+    );
+
+    await hub.cancel(first.transferId);
+    await hub.cancel(second.transferId);
+    await rm(root, { recursive: true, force: true });
+});
+
+test("landingRoot resolver applies a Dest directory changed after hub creation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cwsp-fh-"));
+    let current = join(root, "dest-a");
+    const hub = createFilesHub({ landingRoot: () => current, acceptMode: "manual" });
+
+    const offer = (transferId: string) =>
+        hub.handleIncomingOffer(
+            buildFilesOfferPacket({
+                transferId,
+                sender: "L-196",
+                destinations: ["L-110"],
+                createdAt: Date.now(),
+                expiresAt: Date.now() + 60_000,
+                summary: { fileCount: 1, totalBytes: 3 },
+                batches: [
+                    {
+                        batchId: `${transferId}-0`,
+                        index: 0,
+                        count: 1,
+                        kind: "raw",
+                        asset: {
+                            hash: "h0",
+                            name: `${transferId}-0.bin`,
+                            mimeType: "application/octet-stream",
+                            size: 3,
+                            source: "url",
+                            url: `https://127.0.0.1:8434/files/blob/${transferId}/0`
+                        },
+                        files: [{ name: "a.bin", size: 3 }]
+                    }
+                ]
+            }) as CwspPacket
+        );
+
+    await offer("inc-a");
+    assert.ok(
+        hub.getIncomingOffer("inc-a")?.landingDir.startsWith(join(root, "dest-a")),
+        "first offer lands under the Dest root active at offer time"
+    );
+
+    current = join(root, "dest-b");
+    await offer("inc-b");
+    assert.ok(
+        hub.getIncomingOffer("inc-b")?.landingDir.startsWith(join(root, "dest-b")),
+        "a Dest changed in Settings must apply to the next incoming offer"
+    );
+
+    await hub.declineIncomingOffer("inc-a");
+    await hub.declineIncomingOffer("inc-b");
+    await rm(root, { recursive: true, force: true });
+});
+
 // ---------------------------------------------------------------------------
 // Task 4: progress + cancel GC disk asserts + incoming offer accept/decline
 // ---------------------------------------------------------------------------

@@ -35,6 +35,10 @@
  *   2026-07-22w: files Accept toast ack returns immediately — awaiting the full
  *   GET blocked actionSent; auto-dismiss raced decline and wiped landingDir.
  *   2026-07-23: expose localId to Control pair/hello and persist mesh peer maps.
+ *   2026-12-15: files "Send?" prompt (popup / Document PiP) for outbound staging —
+ *   `need-destinations` now maps to a control prompt state (`domain: files-send`)
+ *   and `share` confirms the offer with the Settings DST. Temp / Dest directories
+ *   come from `shell.filesTempDir` / `shell.filesDestDir` (text, RAMDisk allowed).
  */
 
 import fs from "node:fs";
@@ -73,6 +77,8 @@ import {
     startPathCapabilityMesh,
     type PathCapabilityMeshRuntime
 } from "../shared/neutralino/path-capability-mesh.ts";
+import { resolveFilesRoot } from "../shared/neutralino/files-roots.ts";
+import { buildFilesPromptControlState } from "../shared/neutralino/files-prompt-control.ts";
 import { startWebnativeBackend } from "../shared/webnative/index.ts";
 import { createWindowsProtocolServer } from "./windowsHandlers.ts";
 import { splitMultiValueList } from "@fest-lib/cwsp-shared/v2/index.ts";
@@ -1024,6 +1030,8 @@ export async function main(): Promise<void> {
                               String(shell.filesOpenForShareMode || "auto").trim().toLowerCase() === "manual"
                                   ? "manual"
                                   : "auto";
+                          // WHY: Temp / Dest may have just been saved from the PWA.
+                          await refreshFilesRoots();
                           console.log(JSON.stringify({
                               channel: "cwsp-files-hub",
                               event: "clipboard-files-detected",
@@ -1141,9 +1149,13 @@ export async function main(): Promise<void> {
                       ...packet,
                       what: "files:offer"
                   };
-                  void filesHubRef.handleIncomingOffer(offerPacket as Parameters<
-                      NonNullable<typeof filesHubRef>["handleIncomingOffer"]
-                  >[0]).catch((error) => {
+                  void (async () => {
+                      // WHY: the Dest directory may have just been saved from the PWA.
+                      await refreshFilesRoots();
+                      await filesHubRef!.handleIncomingOffer(offerPacket as Parameters<
+                          NonNullable<typeof filesHubRef>["handleIncomingOffer"]
+                      >[0]);
+                  })().catch((error) => {
                       console.error(JSON.stringify({
                           channel: "cwsp-files-hub",
                           event: "inbound-offer-failed",
@@ -1216,6 +1228,33 @@ export async function main(): Promise<void> {
         return null;
     }
 
+    /**
+     * Effective control prompt state: files prompt first (Send? / Accept / ready),
+     * clipboard prompt otherwise. WHY hoisted out of the clipboard-hub block: the
+     * files-hub must publish the SAME shape on the prompt event bus, or a browser
+     * client would learn about a files prompt only from its 800 ms poll.
+     */
+    const resolvePromptState = (): Record<string, unknown> | null => {
+        const fp = filesHubRef?.getFilesPromptState?.() ?? null;
+        // WHY: the prompt UI is a polling client (standalone window / overlay), so
+        // Silent Mode has to be enforced here — History still records. EXCEPT the
+        // "Send?" gate: it is a blocking decision, not a notification, and silencing
+        // it would strand the staged files with no way to confirm.
+        if (readSilentMode(packageRoot) && fp?.kind !== "need-destinations") return null;
+        if (fp) {
+            // WHY: stable expiresAt across polls — refreshing it on every GET froze
+            // the countdown and confused fingerprint/deadline alignment.
+            const ttl = fp.kind === "ready" ? 90_000 : 120_000;
+            if (!filesPromptExpiresAt || filesPromptExpiresAt < Date.now()) {
+                filesPromptExpiresAt = Date.now() + ttl;
+            }
+            const mapped = buildFilesPromptControlState(fp, filesPromptExpiresAt);
+            if (mapped) return mapped;
+        }
+        filesPromptExpiresAt = 0;
+        return clipboardHub.getPromptState() as unknown as Record<string, unknown> | null;
+    };
+
     if (clipboardHub) {
         hubStatus = () => clipboardHub.status() as unknown as Record<string, unknown>;
         hubReload = () => clipboardHub.reload();
@@ -1223,107 +1262,6 @@ export async function main(): Promise<void> {
         // WHY: control RPC delegates /service/clipboard-prompt to the live hub.
         // Cap→desk files Ask Accept is merged here so the same WinForms/Neutralino
         // toast Accept/Decline buttons drive filesHub.acceptIncomingOffer.
-        const formatFilesBytes = (n: number): string => {
-            if (!Number.isFinite(n) || n <= 0) return "0 B";
-            const units = ["B", "KB", "MB", "GB"];
-            let v = n;
-            let i = 0;
-            while (v >= 1024 && i < units.length - 1) {
-                v /= 1024;
-                i++;
-            }
-            return `${v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
-        };
-        const resolvePromptState = (): Record<string, unknown> | null => {
-            // WHY: the prompt UI is a polling client (standalone window / overlay),
-            // so Silent Mode has to be enforced here. History still records; the
-            // client just never receives a state.
-            if (readSilentMode(packageRoot)) return null;
-            const fp = filesHubRef?.getFilesPromptState?.() ?? null;
-            if (fp && fp.kind === "accept") {
-                const preview =
-                    `${fp.fileCount} file(s) from ${fp.sender || "peer"}` +
-                    ` (${formatFilesBytes(fp.totalBytes)}) — Accept to download`;
-                // WHY: stable expiresAt across polls — toast Get-ToastRemainingMs
-                // prefers state.expiresAt; refreshing now+60s every GET froze the
-                // countdown and confused fingerprint/deadline alignment.
-                if (!filesPromptExpiresAt || filesPromptExpiresAt < Date.now()) {
-                    filesPromptExpiresAt = Date.now() + 120_000;
-                }
-                return {
-                    id: fp.transferId,
-                    kind: "inbound",
-                    mode: "ask",
-                    textPreview: preview,
-                    text: preview,
-                    textLength: preview.length,
-                    hasImage: false,
-                    assetHash: "",
-                    assetMimeType: "",
-                    assetSize: 0,
-                    showErase: false,
-                    showUndo: false,
-                    expiresAt: filesPromptExpiresAt,
-                    dismissMs: 120_000,
-                    imageThumbDataUrl: "",
-                    imageThumbPath: "",
-                    sender: String(fp.sender || ""),
-                    targets: [],
-                    domain: "files",
-                    transferId: fp.transferId
-                };
-            }
-            if (fp && fp.kind === "ready") {
-                const names = (fp.paths || [])
-                    .map((p) => {
-                        try {
-                            return path.basename(p);
-                        } catch {
-                            return "";
-                        }
-                    })
-                    .filter(Boolean)
-                    .slice(0, 3);
-                const nameHint = names.length
-                    ? names.join(", ") + (fp.fileCount > names.length ? "…" : "")
-                    : `${fp.fileCount} file(s)`;
-                const preview = fp.copied
-                    ? `Ready: ${nameHint} — Open File / Open in Folder`
-                    : `Ready: ${nameHint} — Open / Copy / Folder`;
-                if (!filesPromptExpiresAt || filesPromptExpiresAt < Date.now()) {
-                    filesPromptExpiresAt = Date.now() + 90_000;
-                }
-                return {
-                    id: `ready:${fp.transferId}`,
-                    kind: "inbound",
-                    // WHY: mode=ask + domain=files-ready → toast shows Copy;
-                    // mode=notify → already auto-copied (Copy hidden).
-                    mode: fp.copied ? "notify" : "ask",
-                    textPreview: preview,
-                    text: preview,
-                    textLength: preview.length,
-                    hasImage: false,
-                    assetHash: "",
-                    assetMimeType: "",
-                    assetSize: 0,
-                    showErase: false,
-                    showUndo: false,
-                    expiresAt: filesPromptExpiresAt,
-                    dismissMs: 90_000,
-                    imageThumbDataUrl: "",
-                    imageThumbPath: "",
-                    sender: String(fp.sender || ""),
-                    targets: [],
-                    domain: "files-ready",
-                    transferId: fp.transferId,
-                    copied: Boolean(fp.copied),
-                    landingDir: String(fp.landingDir || ""),
-                    paths: Array.isArray(fp.paths) ? fp.paths.slice(0, 16) : []
-                };
-            }
-            filesPromptExpiresAt = 0;
-            return clipboardHub.getPromptState() as unknown as Record<string, unknown> | null;
-        };
         hubPromptGet = () => {
             const state = resolvePromptState();
             // WHY: the main window only falls back to its in-page overlay when the
@@ -1448,6 +1386,46 @@ export async function main(): Promise<void> {
                 }
                 return false;
             }
+            if (fp && fp.kind === "need-destinations" && filesHubRef) {
+                if (action === "share") {
+                    const destinations = (Array.isArray(fp.destinations) ? fp.destinations : [])
+                        .map((d) => String(d || "").trim())
+                        .filter(Boolean);
+                    // WHY: throw (→ 500) instead of a silent no-op — the prompt stays
+                    // open and shows the reason, instead of the popup clearing while
+                    // the staged files go nowhere.
+                    if (destinations.length === 0) {
+                        throw new Error("CWSP_FILES_NO_DESTINATIONS: set DST in Settings");
+                    }
+                    const transferId = fp.transferId;
+                    const phase = filesHubRef.getSession(transferId)?.phase;
+                    if (phase !== "needDestinations") {
+                        throw new Error(`CWSP_FILES_SEND_STALE:${phase ?? "gone"}`);
+                    }
+                    // WHY ack immediately: confirmOffer materializes batches and may
+                    // mirror GB blobs to the gateway — the popup must not block on it.
+                    void filesHubRef.confirmOffer(transferId, destinations).catch((error) => {
+                        console.error(JSON.stringify({
+                            channel: "cwsp-files-hub",
+                            event: "prompt-send-failed",
+                            localId,
+                            transferId,
+                            destinations,
+                            error: error instanceof Error ? error.message : String(error)
+                        }));
+                    });
+                    return { applied: true, text: "", hasImage: false };
+                }
+                if (action === "dismiss") {
+                    try {
+                        await filesHubRef.cancel(fp.transferId);
+                    } catch {
+                        /* */
+                    }
+                    return true;
+                }
+                return false;
+            }
             return action === "take"
                 ? clipboardHub.takeInboundAskForPaste()
                 : clipboardHub.resolvePrompt(action);
@@ -1493,6 +1471,40 @@ export async function main(): Promise<void> {
     // but NEVER kills control + clipboard boot. filesHub stays undefined and the
     // global assignment is skipped; the rest of the backend keeps running.
     let filesHub: ReturnType<typeof createFilesHub> | undefined;
+    /**
+     * Live Temp / Dest roots. WHY not frozen at boot: the PWA saves Settings while the
+     * backend keeps running, so every files operation re-reads them — a RAMDisk set in
+     * Settings applies to the NEXT transfer, with no restart.
+     */
+    const filesRoots = { temp: "", dest: "" };
+    const refreshFilesRoots = async (): Promise<void> => {
+        try {
+            const snap = (await runtime.settings.get()) as Record<string, unknown>;
+            const sh =
+                snap.shell && typeof snap.shell === "object"
+                    ? (snap.shell as Record<string, unknown>)
+                    : {};
+            const temp = resolveFilesRoot(sh.filesTempDir, "temp") ?? "";
+            const dest = resolveFilesRoot(sh.filesDestDir, "dest") ?? "";
+            if (temp === filesRoots.temp && dest === filesRoots.dest) return;
+            filesRoots.temp = temp;
+            filesRoots.dest = dest;
+            console.log(JSON.stringify({
+                channel: "cwsp-files-hub",
+                event: "roots",
+                localId,
+                stageRoot: temp || "default(os.tmpdir()/cwsp-files)",
+                landingRoot: dest || "default(os.tmpdir()/cwsp-files-in)"
+            }));
+        } catch (error) {
+            console.warn(JSON.stringify({
+                channel: "cwsp-files-hub",
+                event: "roots-refresh-failed",
+                localId,
+                error: error instanceof Error ? error.message : String(error)
+            }));
+        }
+    };
     try {
         // WHY: CWSP tab shell.files* → portable.config; apply at hub construct.
         const settingsSnap = (await runtime.settings.get()) as Record<string, unknown>;
@@ -1504,10 +1516,15 @@ export async function main(): Promise<void> {
         const byteTransportHint =
             byteHintRaw === "http" || byteHintRaw === "ws" ? byteHintRaw : "auto";
         const acceptInbound = shell.acceptInboundFilesData !== false;
+        await refreshFilesRoots();
         filesHub = createFilesHub({
             senderId: localId,
             allowShareToAll: shell.filesAllowShareToAll === true,
             byteTransportHint,
+            // WHY resolvers: desktop has no SAF picker — Temp / Dest come from Settings as
+            // text and may point at a RAMDisk. Empty keeps the hub defaults (os.tmpdir()).
+            stageRoot: () => filesRoots.temp || undefined,
+            landingRoot: () => filesRoots.dest || undefined,
             // WHY: acceptInboundFilesData=false → stay on manual prompt and never auto-land.
             acceptMode:
                 acceptInbound && String(shell.filesInboundMode || "ask").toLowerCase() === "auto"
@@ -1532,7 +1549,10 @@ export async function main(): Promise<void> {
                 }
             },
             putBlob: async (input) => {
-                const stageRoot = path.join(packageRoot, ".data", "files-hub");
+                // WHY: published batch bytes are temp data — follow the configured Temp
+                // directory (RAMDisk) when set, otherwise keep the durable package dir.
+                await refreshFilesRoots();
+                const stageRoot = filesRoots.temp || path.join(packageRoot, ".data", "files-hub");
                 const {
                     putFilesBlob,
                     putFilesBlobFromFile,
@@ -1803,6 +1823,15 @@ export async function main(): Promise<void> {
                 } catch {
                     /* history must not break toast */
                 }
+                // WHY: browser/PWA clients cannot be told about a prompt by polling —
+                // they must learn the instant the hub raises one so the Document PiP
+                // gesture can be armed before the auto-dismiss window runs.
+                try {
+                    const next = resolvePromptState();
+                    publishPromptEvent(next ? "prompt" : "prompt-cleared", next);
+                } catch {
+                    /* bus must never break the files hub */
+                }
                 // WHY: Cap→desk Ask Accept must surface the same clipboard-prompt
                 // UI (Accept/Decline). Balloon alone had no Accept action.
                 const kind = state?.kind ?? null;
@@ -1894,12 +1923,27 @@ export async function main(): Promise<void> {
             return { ok: false, error: "no-file-paths" };
         }
         const settingsSnap = (await runtime.settings.get()) as Record<string, unknown>;
+        const shell =
+            settingsSnap.shell && typeof settingsSnap.shell === "object"
+                ? (settingsSnap.shell as Record<string, unknown>)
+                : {};
         const destinations = resolveFilesDestinations(settingsSnap, localId);
+        // WHY: Network drop/paste must honor the same setting as Explorer CF_HDROP —
+        // `manual` holds the staged files until the "Send?" prompt is confirmed.
+        const openForShare =
+            String(shell.filesOpenForShareMode || "auto").trim().toLowerCase() === "manual"
+                ? "manual"
+                : "auto";
+        // WHY no hardcoded peer fallback: an implicit fan-out to fixed ids contradicts
+        // explicit DST. With none configured the hub stages and the "Send?" prompt
+        // says so instead of silently sending nowhere (or to the wrong peers).
+        // WHY refresh: Temp / Dest may have just been saved from the PWA.
+        await refreshFilesRoots();
         const session = await filesHubRef.ingressLocalPaths({
             source: "picker",
             paths,
-            defaultDestinations: destinations.length ? destinations : ["L-196", "L-210"],
-            openForShare: "auto"
+            defaultDestinations: destinations,
+            openForShare
         });
         console.log(JSON.stringify({
             channel: "cwsp-files-hub",

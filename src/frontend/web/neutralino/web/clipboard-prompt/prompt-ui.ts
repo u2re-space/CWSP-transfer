@@ -21,8 +21,9 @@ export type PromptMode = "ask" | "auto" | "notify";
 /**
  * Wire shape of `GET /service/clipboard-prompt`.
  * WHY: `domain` is absent on a plain clipboard prompt and set to `"files"` /
- * `"files-ready"` when the files-hub owns the hold (see windows/index.ts
- * `hubPromptGet`). It is optional here because the control RPC may omit it.
+ * `"files-ready"` / `"files-send"` when the files-hub owns the hold (see
+ * windows/index.ts `resolvePromptState`). It is optional here because the
+ * control RPC may omit it.
  */
 export type PromptState = {
     id?: string;
@@ -255,7 +256,10 @@ export function fingerprint(state: PromptState): string {
         state.showUndo ? "1" : "0",
         state.dismissMs ?? 0,
         state.domain ?? "",
-        state.imageThumbDataUrl ? state.imageThumbDataUrl.length : 0
+        state.imageThumbDataUrl ? state.imageThumbDataUrl.length : 0,
+        // WHY: two different transfers can stage the same count/size — without the
+        // transferId a dismissed prompt would suppress the next one (and vice versa).
+        state.transferId ?? ""
     ].join("|");
 }
 
@@ -285,6 +289,13 @@ function buttonsFor(state: PromptState): ButtonSpec[] {
         if (state.mode === "ask" && !state.copied) {
             out.push({ action: "accept", label: "Copy", variant: "primary" });
         }
+        out.push({ action: "dismiss", label: "Dismiss", variant: "ghost" });
+        return out;
+    }
+
+    // WHY: outbound files are staged, not sent — this prompt is the only send gate.
+    if (state.domain === "files-send") {
+        out.push({ action: "share", label: "Send?", variant: "primary" });
         out.push({ action: "dismiss", label: "Dismiss", variant: "ghost" });
         return out;
     }

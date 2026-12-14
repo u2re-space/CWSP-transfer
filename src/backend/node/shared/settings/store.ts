@@ -65,6 +65,10 @@ export const DEFAULT_NODE_SETTINGS: SettingsBlob = {
         filesIncomingDir: "",
         filesAskDirEveryTime: true,
         filesStagingRoot: "app",
+        // WHY: desktop has no SAF picker — absolute paths typed in Settings (RAMDisk ok).
+        // Empty keeps os.tmpdir()/cwsp-files[-in]; resolved at files-hub construction.
+        filesTempDir: "",
+        filesDestDir: "",
         acceptInboundFilesData: true,
         // WHY: after Cap→desk Accept, CF_HDROP-copy landed files for Paste / re-forward.
         filesCopyOnReceive: true

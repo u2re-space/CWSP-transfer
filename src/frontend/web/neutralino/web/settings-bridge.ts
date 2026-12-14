@@ -65,8 +65,10 @@ function readAuth(explicit?: WebnativeAuth | NeutralinoAuth | null): WebnativeAu
         const g = globalThis as unknown as {
             __WEBNATIVE_AUTH__?: WebnativeAuth | NeutralinoAuth;
             __NEUTRALINO_AUTH__?: NeutralinoAuth;
+            /** Injected by the control server into the PWA index.html it serves. */
+            __CWSP_CONTROL_AUTH__?: NeutralinoAuth;
         };
-        const auth = g.__WEBNATIVE_AUTH__ || g.__NEUTRALINO_AUTH__;
+        const auth = g.__CWSP_CONTROL_AUTH__ || g.__WEBNATIVE_AUTH__ || g.__NEUTRALINO_AUTH__;
         if (auth && typeof auth.port === "number") return auth;
     } catch {
         /* ignore */
@@ -212,13 +214,19 @@ export function readNeutralinoAuth(explicit?: NeutralinoAuth | null): Neutralino
         const g = globalThis as unknown as {
             __NEUTRALINO_AUTH__?: NeutralinoAuth;
             __WEBNATIVE_AUTH__?: NeutralinoAuth;
+            /**
+             * Injected by the Node control server into the served index.html when the
+             * page is hosted by the backend itself (CWSP_WEB_ROOT).
+             */
+            __CWSP_CONTROL_AUTH__?: NeutralinoAuth;
             NL_PORT?: number | string;
         };
         if (explicit && typeof explicit.port === "number") {
             if (isLikelyControlPort(explicit.port, g.NL_PORT)) return explicit;
             return null;
         }
-        const injected = g.__NEUTRALINO_AUTH__ || g.__WEBNATIVE_AUTH__;
+        const injected =
+            g.__CWSP_CONTROL_AUTH__ || g.__NEUTRALINO_AUTH__ || g.__WEBNATIVE_AUTH__;
         if (injected && typeof injected.port === "number") {
             if (isLikelyControlPort(injected.port, g.NL_PORT)) return injected;
             return null;
@@ -230,23 +238,69 @@ export function readNeutralinoAuth(explicit?: NeutralinoAuth | null): Neutralino
 }
 
 /**
+ * Base URL for the control RPC.
+ *
+ * WHY: a page served BY the control server must talk to its own origin — hardcoding
+ * `127.0.0.1` makes a LAN/https-opened page hit the viewer's own loopback and lose
+ * every save. The Neutralino window keeps loopback: its origin is the Neutralino
+ * document server, never control.
+ */
+function controlBase(port: number, controlServed: boolean): string {
+    const loopback = `http://127.0.0.1:${port}`;
+    try {
+        const g = globalThis as { location?: { origin?: string; protocol?: string } };
+        const origin = String(g.location?.origin || "");
+        if (!controlServed) return loopback;
+        if (!origin || origin === "null" || !/^https?:$/i.test(String(g.location?.protocol || ""))) {
+            return loopback;
+        }
+        return origin;
+    } catch {
+        return loopback;
+    }
+}
+
+/** Marker so a wrapped failure is never wrapped twice. */
+class ControlRpcError extends Error {}
+
+async function controlErrorReason(res: Response): Promise<string> {
+    const fallback = `HTTP ${res.status}`;
+    try {
+        const body = (await res.json()) as { error?: unknown } | null;
+        const message = String(body?.error ?? "").trim();
+        return message ? `${fallback} (${message})` : fallback;
+    } catch {
+        return fallback;
+    }
+}
+
+/**
  * Fetch the canonical CWSP control RPC (`/service/config`) with `X-API-Key`.
  * WHY: WebNative and Neutralino share this endpoint for settings:get/patch —
  * the previous implementation hit `/neutralino/config` for both arms, which was
  * incorrect for the WebNative/CWSP contract.
+ *
+ * `required` turns a failure into a thrown `Control RPC …` error: a settings save
+ * that never reached the Node instance must NOT look like a successful save.
  */
 async function serviceConfigFetch<T>(
     auth: WebnativeAuth | NeutralinoAuth,
-    init?: RequestInit
+    init?: RequestInit,
+    opts?: { required?: boolean }
 ): Promise<T | null> {
+    const method = String(init?.method || "GET").toUpperCase();
+    const g = globalThis as { __CWSP_CONTROL_AUTH__?: unknown };
+    const controlServed = Boolean(g.__CWSP_CONTROL_AUTH__);
+    let port = typeof auth.port === "number" && auth.port > 0 ? auth.port : 29110;
+    // INVARIANT: Neutralino Control RPC is :29110. Hub :8434 ≠ settings SoT unless Capacitor.
+    // A control-served page is exempt: its injected auth already points at this server.
+    if (!controlServed && port === 8434) {
+        const key = String(auth.key || "");
+        const looksCapacitorKey = Boolean(key) && key !== "cwsp-neutralino-local";
+        if (!looksCapacitorKey) port = 29110;
+    }
+    const url = `${controlBase(port, controlServed)}/service/config`;
     try {
-        // INVARIANT: Neutralino Control RPC is :29110. Hub :8434 ≠ settings SoT unless Capacitor.
-        let port = typeof auth.port === "number" && auth.port > 0 ? auth.port : 29110;
-        if (port === 8434) {
-            const key = String(auth.key || "");
-            const looksCapacitorKey = Boolean(key) && key !== "cwsp-neutralino-local";
-            if (!looksCapacitorKey) port = 29110;
-        }
         const headers = new Headers(init?.headers);
         headers.set("Content-Type", "application/json");
         if (auth.key) headers.set("X-API-Key", auth.key);
@@ -265,15 +319,29 @@ async function serviceConfigFetch<T>(
             credentials: "omit",
             targetAddressSpace: "loopback"
         };
-        const res = await fetch(`http://127.0.0.1:${port}/service/config`, fetchInit as RequestInit);
-        if (!res.ok) return null;
-        const body = (await res.json()) as T & { control?: { surface?: string } };
-        if (port === 8434) {
+        const res = await fetch(url, fetchInit as RequestInit);
+        if (!res.ok) {
+            const reason = await controlErrorReason(res);
+            if (opts?.required) throw new ControlRpcError(`Control RPC ${method} ${url} failed: ${reason}`);
+            return null;
+        }
+        const body = (await res.json()) as T & { control?: { surface?: string }; ok?: unknown };
+        if (!controlServed && port === 8434) {
             const surface = body && typeof body === "object" ? body.control?.surface : undefined;
             if (surface !== "capacitor-android") return null;
         }
+        if (opts?.required && body && typeof body === "object" && body.ok === false) {
+            throw new ControlRpcError(`Control RPC ${method} ${url} rejected the patch`);
+        }
         return body as T;
-    } catch {
+    } catch (error) {
+        if (error instanceof ControlRpcError) throw error;
+        const reason = error instanceof Error ? error.message : String(error);
+        if (opts?.required) {
+            throw new ControlRpcError(`Control RPC ${method} ${url} failed: ${reason}`);
+        }
+        // WHY: get() stays tolerant (IDB fallback), but it must be diagnosable.
+        console.warn(`[CWSP settings] Control RPC ${method} ${url} unavailable: ${reason}`);
         return null;
     }
 }
@@ -287,13 +355,20 @@ async function neutralinoConfigFetch<T>(
     init?: RequestInit
 ): Promise<T | null> {
     try {
+        const g = globalThis as { __CWSP_CONTROL_AUTH__?: unknown };
+        const base = controlBase(
+            typeof auth.port === "number" && auth.port > 0 ? auth.port : 29110,
+            Boolean(g.__CWSP_CONTROL_AUTH__)
+        );
         const headers = new Headers(init?.headers);
         headers.set("Content-Type", "application/json");
         if (auth.key) headers.set("X-API-Key", auth.key);
-        const res = await fetch(`http://127.0.0.1:${auth.port}/neutralino/config`, {
+        const res = await fetch(`${base}/neutralino/config`, {
             ...init,
             headers,
-            cache: "no-store"
+            cache: "no-store",
+            mode: "cors",
+            credentials: "omit"
         });
         if (!res.ok) return null;
         return (await res.json()) as T;
@@ -326,7 +401,7 @@ export function createWebnativeSettingsArm(
                 settings?: SettingsBlob;
                 portable?: SettingsBlob;
                 snapshot?: SettingsBlob;
-            }>(resolved, { method: "POST", body: JSON.stringify(patch) });
+            }>(resolved, { method: "POST", body: JSON.stringify(patch) }, { required: true });
             return normalizeServiceConfigToAppSettings(body);
         },
         defaults: async () => {
@@ -379,7 +454,7 @@ export function createNeutralinoSettingsArm(
                 settings?: SettingsBlob;
                 portable?: SettingsBlob;
                 snapshot?: SettingsBlob;
-            }>(resolved, { method: "POST", body: JSON.stringify(patch) });
+            }>(resolved, { method: "POST", body: JSON.stringify(patch) }, { required: true });
             return normalizeServiceConfigToAppSettings(body);
         },
         defaults: async () => {

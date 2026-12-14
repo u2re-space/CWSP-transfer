@@ -74,6 +74,18 @@ function controlBase(auth: ControlAuth): string {
     return `http://127.0.0.1:${auth.port}`;
 }
 
+/** Prefer the control RPC's `{ error }` over a bare status code. */
+async function readErrorMessage(response: Response): Promise<string> {
+    const fallback = `HTTP ${response.status}`;
+    try {
+        const body = (await response.json()) as { error?: unknown } | null;
+        const message = String(body?.error ?? "").trim();
+        return message || fallback;
+    } catch {
+        return fallback;
+    }
+}
+
 export function createPromptTransport(): PromptTransport {
     let cached: ControlAuth | null = injectedAuth();
 
@@ -93,8 +105,10 @@ export function createPromptTransport(): PromptTransport {
             // The control port/key moved — re-read the injected globals next time.
             cached = null;
         }
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        return response;
+        if (response.ok) return response;
+        // WHY: control answers a failed action with `{ error }` — "HTTP 500" alone
+        // tells the user nothing (e.g. no DST configured for a files send).
+        throw new Error(await readErrorMessage(response));
     };
 
     return {
