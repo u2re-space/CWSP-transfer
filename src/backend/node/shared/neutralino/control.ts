@@ -47,7 +47,12 @@ import {
     verifyDeviceCode,
     isChromeExtensionOrigin
 } from "./control-attestation.ts";
-import { peerIdsEqual } from "@fest-lib/cwsp-shared/v2/index.ts";
+import {
+    formatFilesContentRange,
+    formatFilesUnsatisfiedRange,
+    parseFilesByteRange,
+    peerIdsEqual,
+} from "@fest-lib/cwsp-shared/v2/index.ts";
 
 export type ClipboardPromptAction =
     | "share"
@@ -1012,27 +1017,61 @@ export async function createNeutralinoControlServer(
                                 return;
                             }
                         }
-                        res.writeHead(200, {
+                        if (!hit.filePath && hit.bytes) {
+                            // The buffer IS the blob — its length is authoritative
+                            // for Content-Length / Range slicing.
+                            size = hit.bytes.length;
+                        }
+                        // Single-range support: resume (`bytes=N-`) and partial
+                        // refetch. An unsatisfiable range is 416; anything a
+                        // server may ignore falls back to the whole blob (200).
+                        const range = parseFilesByteRange(req.headers.range, size);
+                        const baseHeaders: Record<string, string> = {
                             "Content-Type": hit.mimeType || "application/octet-stream",
-                            "Content-Length": String(size),
+                            "Accept-Ranges": "bytes",
                             "Content-Disposition": `attachment; filename="${String(hit.name || batchId).replace(/"/g, "")}"`,
                             "Cache-Control": "no-store",
                             "Access-Control-Allow-Origin": "*",
+                        };
+                        if (range.kind === "unsatisfiable") {
+                            res.writeHead(416, {
+                                ...baseHeaders,
+                                "Content-Range": formatFilesUnsatisfiedRange(size),
+                            });
+                            res.end();
+                            return;
+                        }
+                        const partial = range.kind === "range";
+                        const start = partial ? range.start : 0;
+                        const end = partial ? range.end : Math.max(0, size - 1);
+                        const length = size === 0 ? 0 : end - start + 1;
+                        res.writeHead(partial ? 206 : 200, {
+                            ...baseHeaders,
+                            "Content-Length": String(length),
+                            ...(partial
+                                ? { "Content-Range": formatFilesContentRange({ start, end }, size) }
+                                : {}),
                         });
                         if (req.method === "HEAD") {
                             res.end();
                             return;
                         }
+                        if (length === 0) {
+                            res.end();
+                            return;
+                        }
                         // WHY: stream from disk for GB blobs — res.end(Buffer) OOMs Node.
                         if (hit.filePath) {
-                            const stream = createReadStream(hit.filePath);
+                            const stream = createReadStream(hit.filePath, { start, end });
                             stream.on("error", () => {
                                 try { res.destroy(); } catch { /* */ }
                             });
                             stream.pipe(res);
                             return;
                         }
-                        res.end(hit.bytes ?? Buffer.alloc(0));
+                        // In-memory adapters slice the buffer directly.
+                        const bytes = hit.bytes ?? Buffer.alloc(0);
+                        res.end(bytes.subarray(start, end + 1));
                     } catch (error) {
                         replyJson(500, {
                             error: error instanceof Error ? error.message : String(error),

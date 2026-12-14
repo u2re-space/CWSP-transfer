@@ -16,8 +16,11 @@
  */
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createWriteStream } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { Transform, type Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 
 // WHY: tokens are `exp.base64url(sig)` so verification can reject expired
 // tokens before any HMAC work and without a separate metadata file.
@@ -55,6 +58,20 @@ export interface FilesBlobGetInput {
 }
 
 /**
+ * Streaming upload. WHY: a 512 MiB gateway mirror must never become a Buffer —
+ * the HTTP router hands the raw request stream straight to the store.
+ * `maxBytes` aborts (and discards) an oversized body.
+ */
+export interface FilesBlobPutStreamInput {
+    transferId: string;
+    batchId: string;
+    source: Readable;
+    token?: string;
+    expiresAt?: number;
+    maxBytes?: number;
+}
+
+/**
  * Outcome of a gated `get`. WHY: the HTTP layer must distinguish a bad token
  * (401) from a missing blob (404) and an expired-but-valid token (410). The
  * plain `get()` contract collapses all three to `null`, so `getWithStatus`
@@ -68,10 +85,20 @@ export interface FilesBlobGetResult {
     bytes: Buffer | null;
 }
 
+/** Token-gated handle for streaming reads (Range/206) — no bytes in memory. */
+export interface FilesBlobOpenResult {
+    status: FilesBlobGetStatus;
+    path: string | null;
+    size: number;
+}
+
 export interface FilesBlobStore {
     put(input: FilesBlobPutInput): Promise<FilesBlobPutResult>;
+    putStream(input: FilesBlobPutStreamInput): Promise<FilesBlobPutResult>;
     get(input: FilesBlobGetInput): Promise<Buffer | null>;
     getWithStatus(input: FilesBlobGetInput): Promise<FilesBlobGetResult>;
+    /** Same token/expiry gates as `getWithStatus`, without reading the bytes. */
+    open(input: FilesBlobGetInput): Promise<FilesBlobOpenResult>;
     /** True when blob bytes already on disk (Cap/Neu mirror) — skip pull-cache. */
     has(transferId: string, batchId: string): Promise<boolean>;
     delete(transferId: string, batchId?: string): Promise<void>;
@@ -268,19 +295,82 @@ export function createFilesBlobStore(options?: FilesBlobStoreOptions): FilesBlob
         return expiresAt <= Date.now();
     }
 
+    function resolvePutIdentity(
+        transferId: string,
+        batchId: string,
+        providedToken: string | undefined,
+        providedExpiresAt: number | undefined,
+    ): { token: string; expiresAt: number } {
+        const expiresAt = providedExpiresAt ?? (Date.now() + ttlMs);
+        const token = providedToken && providedToken.length > 0
+            ? providedToken
+            : mintFilesBlobToken(transferId, batchId, secret, expiresAt);
+        return { token, expiresAt };
+    }
+
     return {
         async put(input: FilesBlobPutInput): Promise<FilesBlobPutResult> {
             const { transferId, batchId, bytes, token: providedToken, expiresAt: providedExpiresAt } = input;
-            const expiresAt = providedExpiresAt ?? (Date.now() + ttlMs);
-            const token = providedToken && providedToken.length > 0
-                ? providedToken
-                : mintFilesBlobToken(transferId, batchId, secret, expiresAt);
+            const { token, expiresAt } = resolvePutIdentity(
+                transferId, batchId, providedToken, providedExpiresAt,
+            );
             const filePath = blobPath(rootDir, transferId, batchId);
             const metaPathStr = metaPath(rootDir, transferId, batchId);
             await ensureDir(filePath);
             await writeFile(filePath, bytes);
             await writeMeta(metaPathStr, { transferId, batchId, expiresAt, size: bytes.length });
             return { token, size: bytes.length, path: filePath };
+        },
+
+        async putStream(input: FilesBlobPutStreamInput): Promise<FilesBlobPutResult> {
+            const {
+                transferId,
+                batchId,
+                source,
+                token: providedToken,
+                expiresAt: providedExpiresAt,
+                maxBytes,
+            } = input;
+            const { token, expiresAt } = resolvePutIdentity(
+                transferId, batchId, providedToken, providedExpiresAt,
+            );
+            const filePath = blobPath(rootDir, transferId, batchId);
+            const metaPathStr = metaPath(rootDir, transferId, batchId);
+            await ensureDir(filePath);
+            // WHY: write beside the blob and rename — an aborted upload must never
+            // replace a complete blob with a truncated one.
+            const tempPath = `${filePath}.part-${randomBytes(6).toString("hex")}`;
+            const limit = Number(maxBytes) > 0 ? Number(maxBytes) : 0;
+            let size = 0;
+            let overflow = false;
+            const counter = new Transform({
+                transform(chunk: Buffer, _encoding, done) {
+                    size += chunk.length;
+                    if (limit > 0 && size > limit) {
+                        // WHY: stop writing but keep draining the body — an early
+                        // 413 with an unread request resets the connection on
+                        // some clients (Java HttpURLConnection). Disk and memory
+                        // stay capped either way.
+                        overflow = true;
+                        done();
+                        return;
+                    }
+                    done(null, chunk);
+                },
+            });
+            try {
+                await pipeline(source, counter, createWriteStream(tempPath));
+            } catch (err) {
+                await rm(tempPath, { force: true }).catch(() => {});
+                throw err;
+            }
+            if (overflow) {
+                await rm(tempPath, { force: true }).catch(() => {});
+                throw new Error("CWSP_FILES_BLOB_TOO_LARGE");
+            }
+            await rename(tempPath, filePath);
+            await writeMeta(metaPathStr, { transferId, batchId, expiresAt, size });
+            return { token, size, path: filePath };
         },
 
         async get(input: FilesBlobGetInput): Promise<Buffer | null> {
@@ -301,38 +391,50 @@ export function createFilesBlobStore(options?: FilesBlobStoreOptions): FilesBlob
             }
         },
 
-        async getWithStatus(input: FilesBlobGetInput): Promise<FilesBlobGetResult> {
+        async open(input: FilesBlobGetInput): Promise<FilesBlobOpenResult> {
             const { transferId, batchId, token } = input;
+            const denied = (status: FilesBlobGetStatus): FilesBlobOpenResult => ({
+                status,
+                path: null,
+                size: 0,
+            });
             // No token at all is an auth failure, not a missing blob.
-            if (!token || typeof token !== "string") {
-                return { status: "unauthorized", bytes: null };
-            }
+            if (!token || typeof token !== "string") return denied("unauthorized");
             // Token gate first: a bad token never reaches the filesystem.
             // WHY: we split HMAC verification from expiry so a well-formed
             // expired token (valid signature) still triggers lazy GC below
             // instead of short-circuiting here and leaking blob+meta on disk.
             const sigExpiresAt = verifyFilesBlobTokenSignature(token, transferId, batchId, secret);
-            if (sigExpiresAt === null) {
-                return { status: "unauthorized", bytes: null };
-            }
+            if (sigExpiresAt === null) return denied("unauthorized");
             if (sigExpiresAt <= Date.now()) {
                 // Lazy GC: valid-but-expired token — drop blob + meta, report 410.
                 await this.delete(transferId, batchId).catch(() => {});
-                return { status: "expired", bytes: null };
+                return denied("expired");
             }
-            const metaPathStr = metaPath(rootDir, transferId, batchId);
-            const meta = await readMeta(metaPathStr);
-            if (!meta) return { status: "missing", bytes: null };
+            const meta = await readMeta(metaPath(rootDir, transferId, batchId));
+            if (!meta) return denied("missing");
             if (await isExpired(meta.expiresAt)) {
                 // Lazy GC: meta expired (e.g. ttlMs shorter than token). Drop and 410.
                 await this.delete(transferId, batchId).catch(() => {});
-                return { status: "expired", bytes: null };
+                return denied("expired");
             }
             const filePath = blobPath(rootDir, transferId, batchId);
             try {
                 const st = await stat(filePath);
-                if (!st.isFile()) return { status: "missing", bytes: null };
-                return { status: "ok", bytes: await readFile(filePath) };
+                if (!st.isFile()) return denied("missing");
+                return { status: "ok", path: filePath, size: st.size };
+            } catch {
+                return denied("missing");
+            }
+        },
+
+        async getWithStatus(input: FilesBlobGetInput): Promise<FilesBlobGetResult> {
+            const opened = await this.open(input);
+            if (opened.status !== "ok" || !opened.path) {
+                return { status: opened.status, bytes: null };
+            }
+            try {
+                return { status: "ok", bytes: await readFile(opened.path) };
             } catch {
                 return { status: "missing", bytes: null };
             }
@@ -344,6 +446,19 @@ export function createFilesBlobStore(options?: FilesBlobStoreOptions): FilesBlob
                 const metaPathStr = metaPath(rootDir, transferId, batchId);
                 await rm(filePath, { force: true });
                 await rm(metaPathStr, { force: true });
+                // WHY: an aborted streaming PUT leaves a `.part-*` sibling behind;
+                // a cancel must not leak it on disk.
+                try {
+                    const dir = join(filePath, "..");
+                    const prefix = `${basename(filePath)}.part-`;
+                    for (const entry of await readdir(dir)) {
+                        if (entry.startsWith(prefix)) {
+                            await rm(join(dir, entry), { force: true });
+                        }
+                    }
+                } catch {
+                    /* shard dir gone */
+                }
                 return;
             }
             // No batchId: drop the whole transfer shard dir.
@@ -381,7 +496,6 @@ export function createFilesBlobStore(options?: FilesBlobStoreOptions): FilesBlob
             // Optional coarse sweep: walk root, expire per-meta. Kept simple;
             // production can run this on a timer. Errors are swallowed so a
             // sweep never takes down a request path.
-            const { readdir } = await import("node:fs/promises");
             let shards: string[];
             try {
                 shards = await readdir(rootDir);

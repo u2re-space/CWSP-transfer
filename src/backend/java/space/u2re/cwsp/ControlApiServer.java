@@ -32,6 +32,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -376,6 +377,21 @@ public final class ControlApiServer implements AutoCloseable {
                     writeResponse(out, 404, "{\"error\":\"blob not found or expired\"}", pnaHeaders(origin));
                     return;
                 }
+                final long blobSize = hit.file.length();
+                // Single-range support: resume (`bytes=N-`) and partial refetch.
+                final long[] range = parseByteRange(req.header("range"), blobSize);
+                if (range != null && range[0] < 0L) {
+                    Map<String, String> rangeHeaders = pnaHeaders(origin);
+                    rangeHeaders.put("Accept-Ranges", "bytes");
+                    rangeHeaders.put("Content-Range", "bytes */" + blobSize);
+                    writeResponse(out, 416, "", rangeHeaders);
+                    return;
+                }
+                final long rangeStart = range == null ? 0L : range[0];
+                final long rangeEnd = range == null ? Math.max(0L, blobSize - 1L) : range[1];
+                // WHY: a bounded slice is not "the batch was served" — only a
+                // response that reached the last byte may resolve the outgoing leg.
+                final boolean complete = range == null || rangeEnd >= blobSize - 1L;
                 // WHY: leave "waiting for Accept" as soon as peer starts pulling —
                 // accept/done WS frames often arrive late or never (gateway path).
                 final boolean isGet = "GET".equals(method);
@@ -391,18 +407,19 @@ public final class ControlApiServer implements AutoCloseable {
                 final String progressBatch = batchId;
                 final String progressRemote = remoteHost;
                 writeBinaryFileResponse(
-                        out, 200, hit.file, hit.mimeType, hit.name,
-                        hit.size, "HEAD".equals(method), pnaHeaders(origin),
+                        out, range == null ? 200 : 206, hit.file, hit.mimeType, hit.name,
+                        blobSize, "HEAD".equals(method), pnaHeaders(origin),
                         isGet ? (done, total) -> {
                             try {
                                 emission.FilesOutboundOffer.onBlobServeProgress(
                                         progressCtx, progressTid, progressBatch,
                                         done, total, progressRemote);
                             } catch (Throwable ignored) { /* best-effort */ }
-                        } : null);
+                        } : null,
+                        rangeStart, rangeEnd);
                 // WHY: clear stuck outgoing upload notif when peer finishes HTTP pull
                 // even if they never send files:done (older Cap / Neu).
-                if (isGet) {
+                if (isGet && complete) {
                     try {
                         emission.FilesOutboundOffer.onBlobServed(
                                 appContext, transferId, batchId, remoteHost);
@@ -687,6 +704,7 @@ public final class ControlApiServer implements AutoCloseable {
                         : status == 403 ? "Forbidden"
                         : status == 404 ? "Not Found"
                         : status == 405 ? "Method Not Allowed"
+                        : status == 416 ? "Range Not Satisfiable"
                         : status == 429 ? "Too Many Requests"
                         : "Error";
         StringBuilder sb = new StringBuilder();
@@ -741,8 +759,50 @@ public final class ControlApiServer implements AutoCloseable {
     }
 
     /**
+     * Single-range `Range: bytes=…` parse against a known size.
+     *
+     * @return {@code null} to serve the whole blob (no or ignorable header),
+     *         {@code {start, end}} inclusive for a 206, {@code {-1, -1}} for an
+     *         unsatisfiable range (416).
+     * COMPAT: anything a server may ignore per RFC 9110 (other units, multi-range,
+     * malformed spec) returns null — the receiver then gets the whole blob and
+     * still verifies it.
+     */
+    private static long[] parseByteRange(String header, long size) {
+        if (header == null) return null;
+        String raw = header.trim();
+        if (raw.length() < 6 || !raw.regionMatches(true, 0, "bytes=", 0, 6)) return null;
+        String spec = raw.substring(6).trim();
+        if (spec.indexOf(',') >= 0) return null;
+        int dash = spec.indexOf('-');
+        if (dash < 0) return null;
+        String first = spec.substring(0, dash).trim();
+        String last = spec.substring(dash + 1).trim();
+        if (first.isEmpty() && last.isEmpty()) return null;
+        if (size <= 0L) return new long[]{-1L, -1L};
+        try {
+            if (first.isEmpty()) {
+                long suffix = Long.parseLong(last);
+                if (suffix <= 0L) return new long[]{-1L, -1L};
+                return new long[]{Math.max(0L, size - suffix), size - 1L};
+            }
+            long start = Long.parseLong(first);
+            if (start < 0L) return null;
+            if (start >= size) return new long[]{-1L, -1L};
+            if (last.isEmpty()) return new long[]{start, size - 1L};
+            long end = Long.parseLong(last);
+            if (end < start) return null;
+            return new long[]{start, Math.min(end, size - 1L)};
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
      * Stream a blob file to the socket (constant memory).
      * WHY: writeBinaryResponse(byte[]) OOMs on hundreds-of-MiB Cap shares.
+     * `rangeStart`/`rangeEnd` are inclusive; pass 0 / Long.MAX_VALUE for the
+     * whole file. Progress is reported as absolute bytes of the whole blob.
      */
     private static void writeBinaryFileResponse(
             OutputStream out,
@@ -755,7 +815,7 @@ public final class ControlApiServer implements AutoCloseable {
             Map<String, String> extraHeaders
     ) throws IOException {
         writeBinaryFileResponse(out, status, file, mimeType, fileName,
-                declaredSize, headOnly, extraHeaders, null);
+                declaredSize, headOnly, extraHeaders, null, 0L, Long.MAX_VALUE);
     }
 
     private static void writeBinaryFileResponse(
@@ -767,15 +827,26 @@ public final class ControlApiServer implements AutoCloseable {
             long declaredSize,
             boolean headOnly,
             Map<String, String> extraHeaders,
-            BlobStreamProgress progress
+            BlobStreamProgress progress,
+            long rangeStart,
+            long rangeEnd
     ) throws IOException {
         long size = declaredSize > 0 ? declaredSize : (file != null ? file.length() : 0L);
         if (file != null && file.isFile() && file.length() > 0) size = file.length();
+        long start = Math.max(0L, rangeStart);
+        long end = size > 0 ? Math.min(rangeEnd, size - 1L) : 0L;
+        long length = size == 0 ? 0L : Math.max(0L, end - start + 1L);
+        boolean partial = status == 206;
         String safeName = fileName == null ? "batch.bin" : fileName.replace("\"", "");
         StringBuilder sb = new StringBuilder();
-        sb.append("HTTP/1.1 ").append(status).append(" OK\r\n");
+        sb.append("HTTP/1.1 ").append(status).append(partial ? " Partial Content" : " OK").append("\r\n");
         sb.append("Content-Type: ").append(mimeType != null ? mimeType : "application/octet-stream").append("\r\n");
-        sb.append("Content-Length: ").append(size).append("\r\n");
+        sb.append("Content-Length: ").append(length).append("\r\n");
+        sb.append("Accept-Ranges: bytes\r\n");
+        if (partial) {
+            sb.append("Content-Range: bytes ").append(start).append('-').append(end)
+                    .append('/').append(size).append("\r\n");
+        }
         sb.append("Content-Disposition: attachment; filename=\"").append(safeName).append("\"\r\n");
         sb.append("Cache-Control: no-store\r\n");
         sb.append("Connection: close\r\n");
@@ -786,14 +857,15 @@ public final class ControlApiServer implements AutoCloseable {
         }
         sb.append("\r\n");
         out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
-        if (!headOnly && file != null && file.isFile() && size > 0) {
-            try (InputStream in = new FileInputStream(file)) {
+        if (!headOnly && file != null && file.isFile() && length > 0) {
+            try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                raf.seek(start);
                 byte[] buf = new byte[64 * 1024];
                 int n;
                 long written = 0L;
                 long lastReport = 0L;
                 long lastReportMs = System.currentTimeMillis();
-                while ((n = in.read(buf)) > 0) {
+                while (written < length && (n = raf.read(buf, 0, (int) Math.min(buf.length, length - written))) > 0) {
                     out.write(buf, 0, n);
                     written += n;
                     // WHY: byte OR time gate — slow WAN tails used to look frozen
@@ -801,15 +873,15 @@ public final class ControlApiServer implements AutoCloseable {
                     long now = System.currentTimeMillis();
                     if (progress != null && (
                             written - lastReport >= 256L * 1024L
-                                    || written >= size
+                                    || written >= length
                                     || (written > lastReport && now - lastReportMs >= 400L))) {
                         lastReport = written;
                         lastReportMs = now;
-                        progress.onBytes(written, size);
+                        progress.onBytes(start + written, size);
                     }
                 }
                 if (progress != null && written > 0) {
-                    progress.onBytes(written, size);
+                    progress.onBytes(start + written, size);
                 }
             }
         }

@@ -7,33 +7,56 @@
  * HMAC token carried via `?token=` or `X-CWSP-Files-Token`; the store mints one
  * on PUT when the caller omits it. Status mapping: bad/missing token -> 401,
  * missing blob -> 404, expired-but-valid token -> 410 (lazy GC), success -> 200.
+ *   2026-12-14 (stage 2): PUT streams the request body to disk and GET streams
+ *   from disk with `Range` support (206 / 416) — a gateway mirror must never
+ *   hold a whole batch in RAM, and receivers need byte-range resume.
  *
  * INVARIANT: this router must NOT register a wildcard content-type parser —
  * doing so would hijack JSON/text parsing for every other router mounted on
- * the shared server-v2 app. Only `application/octet-stream` is claimed.
+ * the shared server-v2 app. Only `application/octet-stream` is claimed, and it
+ * is claimed as a STREAM (never buffered).
  */
 
-import type { FastifyInstance, FastifyReply } from "fastify";
+import { createReadStream } from "node:fs";
+import type { Readable } from "node:stream";
+
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
     createFilesBlobStore,
     type FilesBlobStore
 } from "../../../../files/blob-store.ts";
+import {
+    formatFilesContentRange,
+    formatFilesUnsatisfiedRange,
+    parseFilesByteRange,
+} from "../../../../../shared/v2/files-range.ts";
 
 const FILES_TOKEN_HEADER = "X-CWSP-Files-Token";
 const FILES_UPLOAD_SECRET_HEADER = "X-CWSP-Files-Upload-Secret";
 const OCTET_STREAM = "application/octet-stream";
 
+function queryValue(request: FastifyRequest, name: string): string | undefined {
+    const query = request.query as Record<string, unknown> | undefined;
+    const value = query?.[name];
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function headerValue(request: FastifyRequest, name: string): string | undefined {
+    const headers = request.headers as Record<string, string | string[] | undefined> | undefined;
+    const value = headers?.[name.toLowerCase()];
+    if (typeof value === "string") return value.length > 0 ? value : undefined;
+    return Array.isArray(value) && typeof value[0] === "string" && value[0].length > 0
+        ? value[0]
+        : undefined;
+}
+
 /**
  * Resolve the per-request blob token. `?token=` wins over the header so a
  * caller can hand a fetch URL to a peer without forcing a header.
  */
-function resolveToken(request: { query: Record<string, unknown>; headers: Record<string, string | string[] | undefined> }): string | undefined {
-    const queryToken = request.query?.token;
-    if (typeof queryToken === "string" && queryToken.length > 0) return queryToken;
-    const headerToken = request.headers?.[FILES_TOKEN_HEADER.toLowerCase()];
-    if (typeof headerToken === "string" && headerToken.length > 0) return headerToken;
-    return undefined;
+function resolveToken(request: FastifyRequest): string | undefined {
+    return queryValue(request, "token") ?? headerValue(request, FILES_TOKEN_HEADER);
 }
 
 /**
@@ -41,12 +64,8 @@ function resolveToken(request: { query: Record<string, unknown>; headers: Record
  * header for symmetry with `resolveToken`. WHY: a sender re-PUTting a batch
  * may carry the secret in the query so the same URL works for the follow-up.
  */
-function resolveUploadSecret(request: { query: Record<string, unknown>; headers: Record<string, string | string[] | undefined> }): string | undefined {
-    const querySecret = request.query?.uploadSecret;
-    if (typeof querySecret === "string" && querySecret.length > 0) return querySecret;
-    const headerSecret = request.headers?.[FILES_UPLOAD_SECRET_HEADER.toLowerCase()];
-    if (typeof headerSecret === "string" && headerSecret.length > 0) return headerSecret;
-    return undefined;
+function resolveUploadSecret(request: FastifyRequest): string | undefined {
+    return queryValue(request, "uploadSecret") ?? headerValue(request, FILES_UPLOAD_SECRET_HEADER);
 }
 
 /**
@@ -60,6 +79,16 @@ function statusToHttp(status: "ok" | "missing" | "expired" | "unauthorized"): nu
         case "missing": return 404;
         case "expired": return 410;
         case "unauthorized": return 401;
+    }
+}
+
+/** Discard an unconsumed body so the response can still flush on the socket. */
+function drainBody(body: unknown): void {
+    const stream = body as { resume?: () => void } | undefined;
+    try {
+        stream?.resume?.();
+    } catch {
+        /* best-effort */
     }
 }
 
@@ -79,20 +108,19 @@ export const registerFilesHttpRouter = async (
     // never exposed to the router. Tests override via runtimeContext.
     const store: FilesBlobStore = runtimeContext?.filesBlobStore ?? createFilesBlobStore();
 
-    // Claim only `application/octet-stream` as a raw buffer. COMPAT: registering
-    // a wildcard here would break JSON/text parsing for sibling routers on the
-    // shared app, so we deliberately scope this to the files binary media type.
+    // Claim only `application/octet-stream`, and hand the RAW STREAM to the
+    // handler. COMPAT: a wildcard here would break JSON/text parsing for sibling
+    // routers on the shared app; buffering here would put a whole mirror in RAM.
     app.addContentTypeParser(
         OCTET_STREAM,
-        { parseAs: "buffer" },
-        (_request, body, done) => {
-            done(null, body as Buffer);
+        (_request, payload, done) => {
+            done(null, payload);
         }
     );
 
     const routePath = "/files/blob/:transferId/:batchId";
-    // WHY: Fastify default bodyLimit is 1 MiB — Cap mid/large WAN mirrors would
-    // 413 before bytes land. Cap Share targets hundreds of MiB; keep headroom.
+    // Cap for one PUT body. Fastify's bodyLimit does not apply to a stream body,
+    // so the store enforces this while writing and the router maps it to 413.
     const filesPutBodyLimit = Number(process.env.CWS_FILES_BLOB_BODY_LIMIT_BYTES || "")
         || (512 * 1024 * 1024);
 
@@ -102,9 +130,9 @@ export const registerFilesHttpRouter = async (
     // a valid HMAC signature. Anonymous PUTs are rejected with 401 so hostile
     // peers cannot fill the on-disk store. When the caller omits a token, the
     // store mints one and returns it.
-    app.put(routePath, { bodyLimit: filesPutBodyLimit }, async (request, reply: FastifyReply) => {
+    app.put(routePath, async (request, reply: FastifyReply) => {
         const { transferId, batchId } = request.params as { transferId: string; batchId: string };
-        const bytes = Buffer.isBuffer(request.body) ? request.body : Buffer.from("");
+        const body = request.body as Readable | undefined;
         const providedToken = resolveToken(request);
         const providedUploadSecret = resolveUploadSecret(request);
 
@@ -115,46 +143,81 @@ export const registerFilesHttpRouter = async (
             uploadSecret: providedUploadSecret
         });
         if (!authorized) {
+            drainBody(body);
             return reply.code(401).send({ ok: false, error: "unauthorized-upload" });
         }
+        if (!body || typeof body.pipe !== "function") {
+            return reply.code(400).send({ ok: false, error: "stream-body-required" });
+        }
 
-        const result = await store.put({
-            transferId,
-            batchId,
-            bytes,
-            token: providedToken
-        });
-
-        return reply.code(200).send({
-            ok: true,
-            token: result.token,
-            size: result.size
-        });
+        try {
+            const result = await store.putStream({
+                transferId,
+                batchId,
+                source: body,
+                token: providedToken,
+                maxBytes: filesPutBodyLimit
+            });
+            return reply.code(200).send({
+                ok: true,
+                token: result.token,
+                size: result.size
+            });
+        } catch (err) {
+            drainBody(body);
+            const tooLarge = err instanceof Error && err.message === "CWSP_FILES_BLOB_TOO_LARGE";
+            return reply
+                .code(tooLarge ? 413 : 500)
+                .send({ ok: false, error: tooLarge ? "blob-too-large" : "upload-failed" });
+        }
     });
 
-    // GET: stream the blob bytes back to the caller.
+    // GET: stream the blob bytes back to the caller, honouring a single
+    // `Range: bytes=…` (206 / 416) so receivers can resume or refetch a slice.
     // WHY: `exposeHeadRoute: false` here because we register an explicit HEAD
-    // handler below with cheaper no-body semantics (avoids reading the file
-    // just to discard the body for a probe).
+    // handler below with cheaper no-body semantics (no file read at all).
     app.get(routePath, { exposeHeadRoute: false }, async (request, reply: FastifyReply) => {
         const { transferId, batchId } = request.params as { transferId: string; batchId: string };
         const token = resolveToken(request);
 
-        const result = await store.getWithStatus({
+        const opened = await store.open({
             transferId,
             batchId,
             token: token ?? ""
         });
-
-        const httpStatus = statusToHttp(result.status);
-        if (result.status !== "ok" || !result.bytes) {
-            return reply.code(httpStatus).send();
+        if (opened.status !== "ok" || !opened.path) {
+            return reply.code(statusToHttp(opened.status)).send();
         }
-        return reply
-            .code(httpStatus)
+
+        const range = parseFilesByteRange(headerValue(request, "range"), opened.size);
+        if (range.kind === "unsatisfiable") {
+            return reply
+                .code(416)
+                .header("accept-ranges", "bytes")
+                .header("content-range", formatFilesUnsatisfiedRange(opened.size))
+                .send();
+        }
+
+        const partial = range.kind === "range";
+        const start = partial ? range.start : 0;
+        const end = partial ? range.end : Math.max(0, opened.size - 1);
+        const length = opened.size === 0 ? 0 : end - start + 1;
+
+        reply
+            .code(partial ? 206 : 200)
             .header("content-type", OCTET_STREAM)
-            .header("content-length", String(result.bytes.length))
-            .send(result.bytes);
+            .header("content-length", String(length))
+            .header("accept-ranges", "bytes");
+        if (partial) {
+            reply.header("content-range", formatFilesContentRange({ start, end }, opened.size));
+        }
+        if (length === 0) {
+            return reply.send();
+        }
+        const stream = createReadStream(opened.path, { start, end });
+        // WHY: a peer that walks away mid-transfer must not keep the file open.
+        reply.raw.on("close", () => stream.destroy());
+        return reply.send(stream);
     });
 
     // HEAD: same status as GET, no body. Used as a cheap readiness/probe.
@@ -162,18 +225,20 @@ export const registerFilesHttpRouter = async (
         const { transferId, batchId } = request.params as { transferId: string; batchId: string };
         const token = resolveToken(request);
 
-        const result = await store.getWithStatus({
+        const opened = await store.open({
             transferId,
             batchId,
             token: token ?? ""
         });
-
-        const httpStatus = statusToHttp(result.status);
-        if (result.status === "ok" && result.bytes) {
-            reply.header("content-type", OCTET_STREAM);
-            reply.header("content-length", String(result.bytes.length));
+        if (opened.status !== "ok") {
+            return reply.code(statusToHttp(opened.status)).send();
         }
-        return reply.code(httpStatus).send();
+        return reply
+            .code(200)
+            .header("content-type", OCTET_STREAM)
+            .header("content-length", String(opened.size))
+            .header("accept-ranges", "bytes")
+            .send();
     });
 
     // DELETE: sender cancel / GC. Gated by the same token as GET so a hostile
@@ -183,15 +248,13 @@ export const registerFilesHttpRouter = async (
         const { transferId, batchId } = request.params as { transferId: string; batchId: string };
         const token = resolveToken(request);
 
-        const result = await store.getWithStatus({
+        const opened = await store.open({
             transferId,
             batchId,
             token: token ?? ""
         });
-
-        const httpStatus = statusToHttp(result.status);
-        if (result.status !== "ok") {
-            return reply.code(httpStatus).send();
+        if (opened.status !== "ok") {
+            return reply.code(statusToHttp(opened.status)).send();
         }
         await store.delete(transferId, batchId);
         return reply.code(200).send({ ok: true });

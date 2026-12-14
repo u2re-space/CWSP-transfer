@@ -23,7 +23,7 @@ import type { IncomingMessage } from "node:http";
 import type { FilesOfferPayload } from "../../shared/v2/files-types.ts";
 import type { FilesBlobStore } from "./blob-store.ts";
 
-/** Skip pulling blobs larger than this into gateway RAM (sender should mirror). */
+/** Skip pulling blobs larger than this into the gateway store (sender should mirror). */
 const PULL_MAX_BYTES = Number(process.env.CWS_FILES_GATEWAY_PULL_MAX_BYTES || "")
     || (64 * 1024 * 1024);
 /** Mid-size WAN pull (30–50MiB) needs headroom beyond a short LAN RTT. */
@@ -40,24 +40,50 @@ function isPrivateOrLanHost(host: string): boolean {
     return false;
 }
 
-function httpGetBuffer(urlStr: string): Promise<Buffer | null> {
+/**
+ * Outcome of one pull attempt. Flat (not a discriminated union) so callers
+ * need no narrowing under the endpoint's non-strict tsconfig.
+ */
+interface PullOutcome {
+    ok: boolean;
+    /** Bytes stored on success, 0 otherwise. */
+    size: number;
+    /** Failure cause for logs: "request" | "status" | "store" | "". */
+    reason: string;
+}
+
+/**
+ * Stream a private LAN blob straight into the gateway store.
+ * WHY: pulling into a Buffer put up to {@link PULL_MAX_BYTES} in RAM per offer;
+ * the store writes the response to disk and discards anything over the cap.
+ */
+function httpGetToStore(
+    urlStr: string,
+    target: {
+        store: FilesBlobStore;
+        transferId: string;
+        batchId: string;
+        token: string;
+        expiresAt: number;
+    },
+): Promise<PullOutcome> {
     return new Promise((resolve) => {
         let settled = false;
-        const done = (v: Buffer | null) => {
+        const done = (value: PullOutcome) => {
             if (settled) return;
             settled = true;
-            resolve(v);
+            resolve(value);
         };
         try {
-            const target = new URL(urlStr);
-            const isHttps = target.protocol === "https:";
+            const url = new URL(urlStr);
+            const isHttps = url.protocol === "https:";
             const reqFn = isHttps ? httpsRequest : httpRequest;
             const req = reqFn(
                 {
-                    protocol: target.protocol,
-                    hostname: target.hostname,
-                    port: target.port || (isHttps ? 443 : 80),
-                    path: target.pathname + target.search,
+                    protocol: url.protocol,
+                    hostname: url.hostname,
+                    port: url.port || (isHttps ? 443 : 80),
+                    path: url.pathname + url.search,
                     method: "GET",
                     rejectUnauthorized: false,
                     timeout: PULL_TIMEOUT_MS,
@@ -67,41 +93,41 @@ function httpGetBuffer(urlStr: string): Promise<Buffer | null> {
                     const code = res.statusCode || 0;
                     if (code < 200 || code >= 300) {
                         res.resume();
-                        done(null);
+                        done({ ok: false, size: 0, reason: "status" });
                         return;
                     }
-                    const chunks: Buffer[] = [];
-                    let total = 0;
-                    res.on("data", (c) => {
-                        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-                        total += buf.length;
-                        if (total > PULL_MAX_BYTES) {
+                    target.store.putStream({
+                        transferId: target.transferId,
+                        batchId: target.batchId,
+                        source: res,
+                        token: target.token,
+                        expiresAt: target.expiresAt,
+                        maxBytes: PULL_MAX_BYTES,
+                    }).then(
+                        (result) => done({ ok: true, size: result.size, reason: "" }),
+                        () => {
                             try {
-                                req.destroy();
+                                res.destroy();
                             } catch {
                                 /* */
                             }
-                            done(null);
-                            return;
-                        }
-                        chunks.push(buf);
-                    });
-                    res.on("end", () => done(Buffer.concat(chunks)));
-                    res.on("error", () => done(null));
+                            done({ ok: false, size: 0, reason: "store" });
+                        },
+                    );
                 }
             );
-            req.on("error", () => done(null));
+            req.on("error", () => done({ ok: false, size: 0, reason: "request" }));
             req.on("timeout", () => {
                 try {
                     req.destroy();
                 } catch {
                     /* */
                 }
-                done(null);
+                done({ ok: false, size: 0, reason: "request" });
             });
             req.end();
         } catch {
-            done(null);
+            done({ ok: false, size: 0, reason: "request" });
         }
     });
 }
@@ -188,49 +214,46 @@ export async function pullCacheRewrittenOfferBlobs(input: {
             continue;
         }
 
-        const bytes = await httpGetBuffer(srcUrl);
-        if (!bytes || bytes.length === 0) {
-            failed += 1;
+        const outcome = await httpGetToStore(srcUrl, {
+            store,
+            transferId: original.transferId,
+            batchId: String(src.batchId || dst.batchId || ""),
+            token,
+            expiresAt: rewritten.expiresAt || original.expiresAt,
+        });
+        const logMiss = (reason: string): void => {
             console.warn(
                 JSON.stringify({
                     channel: "cwsp-files-gateway",
                     event: "pull-cache-miss",
                     transferId: original.transferId,
                     batchId: src.batchId,
-                    srcHost: host
+                    srcHost: host,
+                    reason
                 })
             );
+        };
+        if (!outcome.ok) {
+            failed += 1;
+            logMiss(outcome.reason);
             continue;
         }
-        try {
-            await store.put({
-                transferId: original.transferId,
-                batchId: String(src.batchId || dst.batchId || ""),
-                bytes,
-                token,
-                expiresAt: rewritten.expiresAt || original.expiresAt
-            });
-            pulled += 1;
-            console.log(
-                JSON.stringify({
-                    channel: "cwsp-files-gateway",
-                    event: "pull-cache-ok",
-                    transferId: original.transferId,
-                    batchId: src.batchId,
-                    size: bytes.length,
-                    srcHost: host
-                })
-            );
-        } catch (err) {
+        if (outcome.size === 0) {
             failed += 1;
-            console.warn(
-                JSON.stringify({
-                    channel: "cwsp-files-gateway",
-                    event: "pull-cache-put-fail",
-                    error: err instanceof Error ? err.message : String(err)
-                })
-            );
+            logMiss("empty");
+            continue;
         }
+        pulled += 1;
+        console.log(
+            JSON.stringify({
+                channel: "cwsp-files-gateway",
+                event: "pull-cache-ok",
+                transferId: original.transferId,
+                batchId: src.batchId,
+                size: outcome.size,
+                srcHost: host
+            })
+        );
     }
     return { pulled, failed };
 }

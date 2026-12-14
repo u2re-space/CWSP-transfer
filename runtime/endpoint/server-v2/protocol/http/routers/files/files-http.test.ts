@@ -364,3 +364,172 @@ test("PUT re-upload with a valid existing token (no upload secret) is 200", asyn
         await teardown(ctx);
     }
 });
+
+async function putAndToken(
+    ctx: TestContext,
+    transferId: string,
+    batchId: string,
+    body: string,
+): Promise<string> {
+    const put = await ctx.app.inject({
+        method: "PUT",
+        url: `/files/blob/${transferId}/${batchId}`,
+        headers: {
+            "content-type": "application/octet-stream",
+            "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET
+        },
+        payload: Buffer.from(body)
+    });
+    assert.equal(put.statusCode, 200);
+    return put.json().token as string;
+}
+
+test("GET without Range advertises Accept-Ranges and streams the whole blob", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trRange", "b0", "0123456789");
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trRange/b0?token=${encodeURIComponent(token)}`
+        });
+        assert.equal(get.statusCode, 200);
+        assert.equal(get.headers["accept-ranges"], "bytes");
+        assert.equal(get.headers["content-length"], "10");
+        assert.equal(get.rawPayload.toString("utf8"), "0123456789");
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("GET with a closed Range returns 206 and exactly that slice", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trRange", "b1", "0123456789");
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trRange/b1?token=${encodeURIComponent(token)}`,
+            headers: { range: "bytes=2-4" }
+        });
+        assert.equal(get.statusCode, 206);
+        assert.equal(get.headers["content-range"], "bytes 2-4/10");
+        assert.equal(get.headers["content-length"], "3");
+        assert.equal(get.headers["accept-ranges"], "bytes");
+        assert.equal(get.rawPayload.toString("utf8"), "234");
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("GET with an open-ended Range resumes from the offset", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trRange", "b2", "0123456789");
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trRange/b2?token=${encodeURIComponent(token)}`,
+            headers: { range: "bytes=7-" }
+        });
+        assert.equal(get.statusCode, 206);
+        assert.equal(get.headers["content-range"], "bytes 7-9/10");
+        assert.equal(get.rawPayload.toString("utf8"), "789");
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("GET with a suffix Range returns the tail", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trRange", "b3", "0123456789");
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trRange/b3?token=${encodeURIComponent(token)}`,
+            headers: { range: "bytes=-3" }
+        });
+        assert.equal(get.statusCode, 206);
+        assert.equal(get.headers["content-range"], "bytes 7-9/10");
+        assert.equal(get.rawPayload.toString("utf8"), "789");
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("GET with an unsatisfiable Range is 416", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trRange", "b4", "0123456789");
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trRange/b4?token=${encodeURIComponent(token)}`,
+            headers: { range: "bytes=50-60" }
+        });
+        assert.equal(get.statusCode, 416);
+        assert.equal(get.headers["content-range"], "bytes */10");
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("GET with an ignorable Range (multi-range) still serves the whole blob", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trRange", "b5", "0123456789");
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trRange/b5?token=${encodeURIComponent(token)}`,
+            headers: { range: "bytes=0-1,5-6" }
+        });
+        assert.equal(get.statusCode, 200);
+        assert.equal(get.rawPayload.toString("utf8"), "0123456789");
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("HEAD advertises Accept-Ranges and the full length without reading the blob", async () => {
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trRange", "b6", "0123456789");
+        const head = await ctx.app.inject({
+            method: "HEAD",
+            url: `/files/blob/trRange/b6?token=${encodeURIComponent(token)}`
+        });
+        assert.equal(head.statusCode, 200);
+        assert.equal(head.headers["accept-ranges"], "bytes");
+        assert.equal(head.headers["content-length"], "10");
+        assert.equal(head.rawPayload.length, 0);
+    } finally {
+        await teardown(ctx);
+    }
+});
+
+test("PUT over the body cap is 413 and keeps the previous blob intact", async () => {
+    const previous = process.env.CWS_FILES_BLOB_BODY_LIMIT_BYTES;
+    process.env.CWS_FILES_BLOB_BODY_LIMIT_BYTES = "8";
+    const ctx = await setup();
+    try {
+        const token = await putAndToken(ctx, "trCap", "b0", "small");
+        const tooBig = await ctx.app.inject({
+            method: "PUT",
+            url: "/files/blob/trCap/b0",
+            headers: {
+                "content-type": "application/octet-stream",
+                "X-CWSP-Files-Upload-Secret": TEST_UPLOAD_SECRET
+            },
+            payload: Buffer.alloc(64, 0x41)
+        });
+        assert.equal(tooBig.statusCode, 413);
+        assert.equal(tooBig.json().ok, false);
+
+        const get = await ctx.app.inject({
+            method: "GET",
+            url: `/files/blob/trCap/b0?token=${encodeURIComponent(token)}`
+        });
+        assert.equal(get.statusCode, 200);
+        assert.equal(get.rawPayload.toString("utf8"), "small");
+    } finally {
+        await teardown(ctx);
+        if (previous === undefined) delete process.env.CWS_FILES_BLOB_BODY_LIMIT_BYTES;
+        else process.env.CWS_FILES_BLOB_BODY_LIMIT_BYTES = previous;
+    }
+});
