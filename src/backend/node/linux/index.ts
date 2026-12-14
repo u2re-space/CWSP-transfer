@@ -26,6 +26,7 @@ import {
     startNeutralinoBackend,
     createClipboardHub,
     createClipboardPromptHost,
+    publishPromptEvent,
     createFilesHub,
     type FilesPromptState
 } from "../shared/neutralino/index.ts";
@@ -294,6 +295,9 @@ export async function main(): Promise<void> {
               controlPort,
               apiKey,
               publicDir: path.join(packageRoot, "build", "neutralino"),
+              // WHY: PWA path — serve the built browser frontend on the control port.
+              // Unset (default) keeps the Neutralino behaviour byte-identical.
+              webRoot: process.env.CWSP_WEB_ROOT || undefined,
               onDispatch,
               onClipboard,
               onClipboardHubStatus: async () => hubStatus(),
@@ -669,6 +673,11 @@ export async function main(): Promise<void> {
                     upsertClipboardPromptHistory(packageRoot, state);
                 } catch {
                     /* history must not break prompt */
+                }
+                try {
+                    publishPromptEvent(state ? "prompt" : "prompt-cleared", state ?? null);
+                } catch {
+                    /* bus must never break the hub */
                 }
                 try {
                     promptHost.ensureRunning();

@@ -19,6 +19,8 @@ import {
 } from "../settings/index.ts";
 import {
     createNeutralinoControlServer,
+    publishPromptEvent,
+    subscribePromptEvents,
     type NeutralinoControlAuth,
     type NeutralinoControlServer
 } from "./control.ts";
@@ -62,6 +64,8 @@ import {
 
 export {
     createNeutralinoControlServer,
+    publishPromptEvent,
+    subscribePromptEvents,
     createClipboardHub,
     createClipboardPromptHost,
     createFilesHub,
@@ -100,6 +104,11 @@ export interface StartNeutralinoBackendOptions {
     platform: "windows" | "linux";
     configPath?: string;
     publicDir?: string;
+    /**
+     * Serve a built frontend (PWA) from this directory on the control port.
+     * Env: CWSP_WEB_ROOT. Unset = no static serving (Neutralino path unchanged).
+     */
+    webRoot?: string;
     controlPort?: number;
     apiKey?: string;
     shellMeta?: Record<string, unknown>;
@@ -161,8 +170,23 @@ export interface StartNeutralinoBackendOptions {
     ) => Promise<{ bytes: Buffer; mimeType: string; name: string } | null>;
 }
 
-/** CRX Extension default Local hub port — cleartext Control alias when free. */
-export const NEUTRALINO_CONTROL_HUB_ALIAS_PORT = 8434;
+/**
+ * CRX Extension default Local hub port — cleartext Control alias when free.
+ *
+ * WHY env-overridable: an SSH/VSCodium port-forward of :8434 makes the desk backend
+ * fail with EADDRINUSE and log `alias-skip`. The app must be able to move the alias
+ * off the forwarded port instead of retrying forever.
+ * `CWSP_CONTROL_ALIAS_PORT=0` disables the alias entirely.
+ */
+const RAW_ALIAS_PORT = String(process.env.CWSP_CONTROL_ALIAS_PORT ?? "8434").trim();
+const PARSED_ALIAS_PORT = Number(RAW_ALIAS_PORT);
+export const NEUTRALINO_CONTROL_HUB_ALIAS_PORT =
+    RAW_ALIAS_PORT === "" || !Number.isFinite(PARSED_ALIAS_PORT) || PARSED_ALIAS_PORT < 0
+        ? 8434
+        : Math.floor(PARSED_ALIAS_PORT);
+/** True when the alias must not be opened at all. */
+export const NEUTRALINO_CONTROL_HUB_ALIAS_DISABLED =
+    NEUTRALINO_CONTROL_HUB_ALIAS_PORT === 0;
 
 export interface NeutralinoBackendRuntime {
     platform: "windows" | "linux";
@@ -219,14 +243,24 @@ export async function startNeutralinoBackend(
 
     const control = await createNeutralinoControlServer({
         ...controlShared,
-        port: options.controlPort
+        port: options.controlPort,
+        webRoot: options.webRoot
     });
 
     // WHY: CRX Extension Local hub URL defaults to http(s)://127.0.0.1:8434 — expose the
     // same /service/config SoT there when the port is free (skip if local CWSP hub owns it).
     let controlAlias: NeutralinoControlServer | null = null;
     const primaryPort = control.auth.port;
-    if (primaryPort !== NEUTRALINO_CONTROL_HUB_ALIAS_PORT) {
+    if (NEUTRALINO_CONTROL_HUB_ALIAS_DISABLED) {
+        console.log(
+            JSON.stringify({
+                channel: "cwsp-control",
+                event: "alias-disabled",
+                primaryPort,
+                note: "CWSP_CONTROL_ALIAS_PORT=0"
+            })
+        );
+    } else if (primaryPort !== NEUTRALINO_CONTROL_HUB_ALIAS_PORT) {
         try {
             controlAlias = await createNeutralinoControlServer({
                 ...controlShared,

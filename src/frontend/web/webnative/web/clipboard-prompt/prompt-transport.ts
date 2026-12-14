@@ -1,0 +1,164 @@
+/*
+ * Filename: prompt-transport.ts
+ * FullPath: apps/CWSP-transfer/src/frontend/web/webnative/web/clipboard-prompt/prompt-transport.ts
+ * FIND:cwsp-pwa-prompt-pip
+ * TAG:cwsp,pwa,clipboard,prompt,pip,event-source
+ *
+ * WHY: the PWA page talks to the Node control RPC on its OWN origin — the backend
+ * serves it, so there is no cross-origin hop and no CORS.
+ * WHY an EventSource: a clipboard prompt is raised asynchronously by the Node hub and
+ * Document Picture-in-Picture `requestWindow()` needs transient activation. Polling
+ * every 800 ms meant the page learned about a prompt long after the auto-dismiss
+ * window had started. The push bus lets the page arm the PiP surface in time.
+ * INVARIANT: EventSource cannot set X-API-Key, so it authenticates with `?key=` —
+ * the same precedent the control server already uses for history previews.
+ */
+
+import type { PromptAction, PromptState } from "./prompt-ui";
+
+export type ControlAuth = { port: number; key: string };
+
+export type PromptSnapshot = {
+    state: PromptState | null;
+    /**
+     * True when a standalone prompt window owns the prompt.
+     * The Neutralino host is being removed, so this is false in the PWA path — it is
+     * kept so the overlay/PiP fallback logic stays identical.
+     */
+    hostRunning: boolean;
+};
+
+export type PromptEventName = "prompt" | "prompt-cleared";
+
+export type PromptTransport = {
+    /** `null` state = no prompt held. Throws when the control host is unreachable. */
+    fetchState(): Promise<PromptSnapshot>;
+    postAction(action: PromptAction): Promise<void>;
+    openExternal(url: string): Promise<void>;
+    /**
+     * Subscribe to the push bus. Returns the unsubscribe function.
+     * The caller must still poll as a safety net — a dropped SSE stream must never
+     * mean "no prompts".
+     */
+    subscribe(onEvent: (event: PromptEventName, payload: unknown) => void): () => void;
+};
+
+/** The control server injects this into the served index.html. */
+function injectedAuth(): ControlAuth | null {
+    const g = globalThis as unknown as {
+        __CWSP_CONTROL_AUTH__?: { port?: number; key?: string };
+        __NEUTRALINO_AUTH__?: { port?: number; key?: string };
+        __WEBNATIVE_AUTH__?: { port?: number; key?: string };
+    };
+    for (const candidate of [g.__CWSP_CONTROL_AUTH__, g.__NEUTRALINO_AUTH__, g.__WEBNATIVE_AUTH__]) {
+        if (candidate && typeof candidate.port === "number" && candidate.key) {
+            return { port: candidate.port, key: String(candidate.key) };
+        }
+    }
+    return null;
+}
+
+/**
+ * Same-origin base when the page was served by the control server, absolute otherwise.
+ * WHY: `location.origin` is the control server in the PWA path; the absolute form only
+ * matters for the dev server, where the page is not served by the backend.
+ */
+function controlBase(auth: ControlAuth): string {
+    try {
+        if (globalThis.location?.origin && globalThis.location.origin !== "null") {
+            return globalThis.location.origin;
+        }
+    } catch {
+        /* no location */
+    }
+    return `http://127.0.0.1:${auth.port}`;
+}
+
+export function createPromptTransport(): PromptTransport {
+    let cached: ControlAuth | null = injectedAuth();
+
+    const auth = (): ControlAuth => {
+        cached ??= injectedAuth() ?? { port: 29110, key: "cwsp-neutralino-local" };
+        return cached;
+    };
+
+    const request = async (init: RequestInit): Promise<Response> => {
+        const current = auth();
+        const response = await fetch(`${controlBase(current)}/service/clipboard-prompt`, {
+            ...init,
+            cache: "no-store",
+            headers: { ...(init.headers ?? {}), "X-API-Key": current.key }
+        });
+        if (response.status === 401 || response.status === 403) {
+            // The control port/key moved — re-read the injected globals next time.
+            cached = null;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response;
+    };
+
+    return {
+        async fetchState() {
+            const data = (await (await request({ method: "GET" })).json()) as
+                | {
+                      state?: PromptState;
+                      prompt?: PromptState;
+                      kind?: string;
+                      hostRunning?: boolean;
+                  }
+                | null;
+            // COMPAT: control RPC returns `prompt` (canonical) and `state` (legacy);
+            // older flat shapes put `kind` at the top level.
+            const state = data?.state ?? data?.prompt ?? (data?.kind ? (data as PromptState) : null);
+            return {
+                state: state && state.kind != null ? state : null,
+                hostRunning: data?.hostRunning === true
+            };
+        },
+        async postAction(action) {
+            await request({
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ action })
+            });
+        },
+        async openExternal(url) {
+            // WHY: the Neutralino native API is gone in the PWA path; a plain window.open
+            // is the browser equivalent and needs no bridge.
+            const opened = globalThis.open?.(url, "_blank", "noopener,noreferrer");
+            if (!opened && typeof globalThis.open !== "function") {
+                throw new Error("window.open unavailable");
+            }
+        },
+        subscribe(onEvent) {
+            const current = auth();
+            let source: EventSource | null = null;
+            try {
+                source = new EventSource(
+                    `${controlBase(current)}/service/clipboard-prompt/events?key=${encodeURIComponent(current.key)}`
+                );
+            } catch {
+                return () => undefined;
+            }
+            const bind = (name: PromptEventName): void => {
+                source?.addEventListener(name, (event) => {
+                    try {
+                        onEvent(name, JSON.parse((event as MessageEvent).data));
+                    } catch {
+                        /* malformed frame must not kill the stream */
+                    }
+                });
+            };
+            bind("prompt");
+            bind("prompt-cleared");
+            return () => {
+                try {
+                    source?.close();
+                } catch {
+                    /* already closed */
+                }
+                source = null;
+            };
+        }
+    };
+}

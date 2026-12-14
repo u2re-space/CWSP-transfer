@@ -25,6 +25,8 @@ export const DEFAULTS = Object.freeze({
     dir110Java: process.env.CWSP_DEPLOY_110_DIR_JAVA || "C:/U2RE/cwsp-java",
     dir110Neutralino:
         process.env.CWSP_DEPLOY_110_DIR_NEUTRALINO || "C:/U2RE/cwsp-neutralino",
+    /** PWA host: the Node backend serving the built browser frontend. */
+    dir110Pwa: process.env.CWSP_DEPLOY_110_DIR_PWA || "C:/U2RE/cwsp-pwa",
     host200: process.env.CWSP_DEPLOY_200_HOST || "192.168.0.200",
     user200: process.env.CWSP_DEPLOY_200_USER || os.userInfo().username || "u2re-dev",
     dir200Node: process.env.CWSP_DEPLOY_200_DIR_NODE || "/home/u2re-dev/cwsp-node",
@@ -67,6 +69,7 @@ export function dirForRuntime(kind, runtime) {
     if (kind === "110") {
         if (rt === "java") return DEFAULTS.dir110Java;
         if (rt === "neutralino") return DEFAULTS.dir110Neutralino;
+        if (rt === "pwa") return DEFAULTS.dir110Pwa;
         return DEFAULTS.dir110Node;
     }
     if (rt === "java") return DEFAULTS.dir200Java;

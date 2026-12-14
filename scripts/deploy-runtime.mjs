@@ -8,7 +8,7 @@
  *   left a stale .exe + resources.neu on the desk (UI fixes never landed).
  *
  * Usage:
- *   node scripts/deploy-runtime.mjs --target 110|200 --runtime node|java|neutralino [--dry-run]
+ *   node scripts/deploy-runtime.mjs --target 110|200 --runtime node|java|neutralino|pwa [--dry-run]
  *   node scripts/deploy-runtime.mjs --target 110 --runtime neutralino --rebuild
  *
  * Destinations (override via env):
@@ -44,7 +44,7 @@ function printHelp() {
 
 Options:
   --target <110|200>                              (required)
-  --runtime <node|java|neutralino|windows>        (required; windows ≡ neutralino)
+  --runtime <node|java|neutralino|pwa|windows>     (required; windows ≡ neutralino)
   --dry-run                                       print actions only
   --rebuild                                       force Neutralino rebuild before deploy
   --skip-build                                    never rebuild Neutralino (fail if missing)
@@ -164,6 +164,106 @@ Set \`CWSP_CLIPBOARD_HUB=0\` if you must run this process on a server host.
     if (fs.existsSync(path.join(APP_ROOT, "build/webnative"))) {
         copyTree(path.join(APP_ROOT, "build/webnative"), path.join(stageRoot, "build/webnative"));
     }
+}
+
+/**
+ * Stage the PWA host: the PROVEN self-contained Node backend (packaged by
+ * build-neutralino.mjs --backend-only — vendored cwsp-shared, packaged alias loader,
+ * npm-installed deps) plus the built browser frontend that backend serves.
+ *
+ * WHY not stageNode: it ships source plus the DEV alias loader, which resolves
+ * `@fest-lib/cwsp-shared` OUTSIDE the package, and it ships no node_modules — the
+ * result cannot run standalone on the desk. The Neutralino packaging already solves
+ * that, so reuse it instead of inventing a second one.
+ */
+function stagePwa(stageRoot, platform) {
+    rimraf(stageRoot);
+    fs.mkdirSync(stageRoot, { recursive: true });
+
+    const r = spawnSync(
+        process.execPath,
+        [path.join(HERE, "build-neutralino.mjs"), "--backend-only", "--platform", platform],
+        { cwd: APP_ROOT, stdio: "inherit" }
+    );
+    if (r.status !== 0) throw new Error("backend-only packaging failed");
+
+    const candidates = [
+        resolveNeutralinoPackageSource(platform),
+        path.join(APP_ROOT, "build", "neutralino", platform),
+        path.join(APP_ROOT, "build", "neutralino", "app"),
+        path.join(APP_ROOT, "build", "cwsp-neutralino"),
+        path.join(APP_ROOT, "build", "deploy", `local-${platform}-neutralino`)
+    ].filter(Boolean);
+
+    const backendDir = candidates
+        .map((dir) => path.join(dir, "backend", "node"))
+        .find((dir) => fs.existsSync(path.join(dir, "resolve-aliases.mjs")));
+    if (!backendDir) {
+        throw new Error("packaged backend/node not found after --backend-only");
+    }
+    // WHY not copyTree: it skips every `build` / `dist` directory, and node_modules is
+    // full of them (human-signals/build/src/main.js is required by clipboardy -> execa).
+    // A filtered copy silently produced a backend that died on ERR_MODULE_NOT_FOUND.
+    fs.cpSync(backendDir, path.join(stageRoot, "backend", "node"), {
+        recursive: true,
+        force: true
+    });
+
+    const web = path.join(APP_ROOT, "build", "webnative");
+    if (!fs.existsSync(path.join(web, "index.html"))) {
+        throw new Error("build/webnative/index.html missing — run: npm run build:webnative:web");
+    }
+    copyTree(web, path.join(stageRoot, "build", "webnative"));
+
+    writeText(
+        path.join(stageRoot, "start-pwa.cmd"),
+        [
+            "@echo off",
+            "rem WHY: the control server serves build/webnative and injects the desk auth",
+            "rem into index.html, so the browser needs no Neutralino at all.",
+            "set CWSP_WEB_ROOT=%~dp0build\\webnative",
+            "rem WHY overridable: VSCodium's remote port-forward can hold :8434 and make",
+            "rem the alias fail with EADDRINUSE (logged as alias-skip, app keeps working).",
+            "rem Set CWSP_CONTROL_ALIAS_PORT=0 to drop the alias entirely.",
+            "if not defined CWSP_CONTROL_ALIAS_PORT set CWSP_CONTROL_ALIAS_PORT=8434",
+            'node "%~dp0backend\\node\\run-backend.mjs"',
+            ""
+        ].join("\r\n")
+    );
+    writeText(
+        path.join(stageRoot, "start-pwa.sh"),
+        [
+            "#!/usr/bin/env bash",
+            "set -euo pipefail",
+            'HERE="$(cd "$(dirname "$0")" && pwd)"',
+            'export CWSP_WEB_ROOT="$HERE/build/webnative"',
+            "# WHY overridable: VSCodium's remote port-forward can hold :8434 and make",
+            "# the alias fail with EADDRINUSE (logged as alias-skip, app keeps working).",
+            "# Export CWSP_CONTROL_ALIAS_PORT=0 to drop the alias entirely.",
+            'export CWSP_CONTROL_ALIAS_PORT="${CWSP_CONTROL_ALIAS_PORT:-8434}"',
+            'exec node "$HERE/backend/node/run-backend.mjs"',
+            ""
+        ].join("\n")
+    );
+    writeText(
+        path.join(stageRoot, "README.md"),
+        `# cwsp-pwa
+
+Node backend + the browser frontend it serves. No Neutralino.
+
+\`\`\`bash
+./start-pwa.sh            # linux
+start-pwa.cmd             # windows
+\`\`\`
+
+Then open \`http://127.0.0.1:<control-port>/\` in a browser. The control server serves
+\`build/webnative\` and injects \`window.__CWSP_CONTROL_AUTH__\` into \`index.html\`, so the
+page talks to the same origin with \`X-API-Key\` like any other client.
+
+Static serving is loopback-only — \`index.html\` carries the desk API key.
+`
+    );
+    console.log(`[deploy:pwa] staged backend/node ← ${backendDir}`);
 }
 
 function stageJava(stageRoot, platform) {
@@ -585,14 +685,18 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
     if (useWindowsPaths && !dryRun) {
         console.log(`[deploy] ssh ${sshTarget} stop cwsp-neutralino + orphan node/extNode`);
         // WHY: UTF-16LE EncodedCommand avoids nested quote breakage over ssh.
+        // WHY: the filter must match the TARGET dir, not a hardcoded name. The PWA
+        // backend runs from C:\U2RE\cwsp-pwa and was NOT matched by 'cwsp-neutralino',
+        // so the old process kept its files open while rsync replaced them — that is
+        // what made the transfer die mid-stream.
+        const dirLeaf = String(dir).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "cwsp";
         const stopPs = [
             "$ErrorActionPreference='SilentlyContinue'",
             "taskkill /F /IM cwsp-neutralino-win_x64.exe /T 2>$null | Out-Null",
             "Get-CimInstance Win32_Process | Where-Object {",
-            "  $_.Name -in @('node.exe','cmd.exe') -and $_.CommandLine -and ($_.CommandLine -match 'cwsp-neutralino')",
+            "  $_.Name -in @('node.exe','cmd.exe') -and $_.CommandLine -and ($_.CommandLine -match 'cwsp-neutralino' -or $_.CommandLine -match '" + dirLeaf.replace(/'/g, "''") + "')",
             "} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }",
-            "Start-Sleep -Milliseconds 800",
-            "Remove-Item -Force 'C:\\U2RE\\cwsp-neutralino\\neutralinojs.log' -ErrorAction SilentlyContinue"
+            "Start-Sleep -Milliseconds 1500"
         ].join("; ");
         const encoded = Buffer.from(stopPs, "utf16le").toString("base64");
         spawnSync(
@@ -670,18 +774,50 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
                 "P **/window_state.config.json"
             );
         }
+        // WHY --blocking-io: the desk's MSYS rsync 3.4.4 receiver uses a non-blocking
+        // socket and aborts with `safe_write failed ... Resource temporarily unavailable
+        // (11)` on a 3.5.2 sender, killing the transfer mid-stream. Blocking I/O is the
+        // documented flag for exactly that symptom.
+        if (!baseArgs.includes("--blocking-io")) baseArgs.push("--blocking-io");
         const args = [...baseArgs, `${stageRoot}/`, `${remote}/`];
         console.log(`[deploy] rsync ${args.join(" ")}`);
         if (dryRun) return;
-        const r = spawnSync("rsync", args, { stdio: "inherit" });
-        // MSYS rsync may still warn on odd links; treat only hard failures as fatal.
-        if (r.status !== 0 && r.status !== 23) throw new Error("rsync failed");
-        if (r.status === 23) {
-            console.warn(
-                "[deploy] rsync completed with partial transfer warnings (code 23)"
-            );
+        // WHY retries: the desk's MSYS rsync 3.4.4 receiver intermittently aborts with
+        // `safe_write failed ... Resource temporarily unavailable (11)` against a 3.5.2
+        // sender. --blocking-io reduces it but does not remove it, and a single failure
+        // used to leave the desk on a stale build with no indication. Each retry
+        // throttles harder and compresses less.
+        let lastStatus = 0;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+            const attemptArgs =
+                attempt === 1
+                    ? args
+                    : [
+                          ...args.filter((a) => a !== "-azL"),
+                          "-aL",
+                          "--bwlimit=4000",
+                          ...(attempt === 3 ? ["--no-compress"] : [])
+                      ];
+            if (attempt > 1) {
+                console.warn(
+                    `[deploy] rsync retry ${attempt}/3 (throttled)`
+                );
+            }
+            const r = spawnSync("rsync", attemptArgs, { stdio: "inherit" });
+            lastStatus = r.status ?? 1;
+            // MSYS rsync may still warn on odd links; treat only hard failures as fatal.
+            if (lastStatus === 0) {
+                if (attempt > 1) console.log(`[deploy] rsync succeeded on attempt ${attempt}`);
+                return;
+            }
+            if (lastStatus === 23) {
+                console.warn(
+                    "[deploy] rsync completed with partial transfer warnings (code 23)"
+                );
+                return;
+            }
         }
-        return;
+        throw new Error(`rsync failed after 3 attempts (status ${lastStatus})`);
     }
 
     const remote = `${user}@${host}:${scpDir}`;
@@ -703,7 +839,7 @@ function main() {
         console.error("--target must be 110 or 200");
         process.exit(1);
     }
-    if (!["node", "java", "neutralino"].includes(args.runtime)) {
+    if (!["node", "java", "neutralino", "pwa"].includes(args.runtime)) {
         console.error("--runtime must be node, java, or neutralino");
         process.exit(1);
     }
@@ -720,10 +856,16 @@ function main() {
         args.target === "110" ? "windows" : "linux";
 
     console.log(`[deploy] staging ${args.runtime} (${platform}) → ${stageRoot}`);
+    let remoteDir = spec.dir;
     if (args.runtime === "node") {
         stageNode(stageRoot);
     } else if (args.runtime === "java") {
         stageJava(stageRoot, platform);
+    } else if (args.runtime === "pwa") {
+        stagePwa(stageRoot, platform);
+        // WHY: the staged tree IS the package root (backend/node + build/webnative), so
+        // the PWA payload must land in the PWA dir, not the Neutralino one.
+        remoteDir = targetSpec(args.target, "pwa").dir;
     } else {
         stageNeutralino(stageRoot, platform, {
             rebuild: args.rebuild,
@@ -731,11 +873,11 @@ function main() {
         });
     }
 
-    console.log(`[deploy] ${spec.label} → ${spec.user}@${spec.host}:${spec.dir}`);
+    console.log(`[deploy] ${spec.label} → ${spec.user}@${spec.host}:${remoteDir}`);
     remoteSync({
         user: spec.user,
         host: spec.host,
-        dir: spec.dir,
+        dir: remoteDir,
         stageRoot,
         dryRun: args.dryRun,
         windowsRemote: Boolean(spec.windowsRemote)

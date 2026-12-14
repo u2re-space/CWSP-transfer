@@ -16,6 +16,9 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import path from "node:path";
+import { createReadStream } from "node:fs";
+import { stat as fsStat, readFile as fsReadFile } from "node:fs/promises";
 
 import type { NodeSettingsBackend, SettingsBlob } from "../settings/types.ts";
 import {
@@ -91,6 +94,14 @@ export interface CreateNeutralinoControlOptions {
     apiKey?: string;
     /** Optional Neutralino shell metadata returned by GET /neutralino/config. */
     shellMeta?: Record<string, unknown>;
+    /**
+     * Serve a built frontend (PWA) from this directory on the control port.
+     * WHY: the Neutralino framework serves the UI on its own port, so without it the
+     * Node backend has no way to hand a browser the built frontend.
+     * SECURITY: loopback-only — index.html carries the desk API key, so a LAN-bound
+     * control server must never hand it to a remote client.
+     */
+    webRoot?: string;
     /**
      * Protocol ingest hook (ProtocolServer.ingest).
      * WHY: WebView + extNode need a loopback path into the TS protocol without IPC reply races.
@@ -366,6 +377,151 @@ function expandCoreEndpointIntoPortable(parsed: SettingsBlob): {
  * SECURITY: public https Origin must present X-Control-Session after live deviceCode;
  * desk X-API-Key remains for loopback/Capacitor only.
  */
+const WEB_MIME: Record<string, string> = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".wasm": "application/wasm"
+};
+
+/**
+ * Serve one asset from the PWA build.
+ * WHY: a browser cannot attach X-API-Key to a document request, so the desk control
+ * auth is injected into the served HTML instead — the page then talks to the same
+ * origin with the header like any other client.
+ * Returns false when nothing matched, so the caller falls through to the normal routes.
+ */
+async function serveWebAsset(
+    res: ServerResponse,
+    method: string | undefined,
+    pathName: string,
+    webRoot: string,
+    auth: { port: number; key: string }
+): Promise<boolean> {
+    if (method !== "GET" && method !== "HEAD") return false;
+
+    let rel: string;
+    try {
+        rel = decodeURIComponent(pathName);
+    } catch {
+        rel = pathName;
+    }
+    if (rel.includes("\0")) return false;
+
+    const root = path.resolve(webRoot);
+    let target = path.resolve(root, "." + (rel.startsWith("/") ? rel : `/${rel}`));
+    // SECURITY: never escape the web root.
+    if (target !== root && !target.startsWith(root + path.sep)) return false;
+
+    let stat = await fsStat(target).catch(() => null);
+    if (stat?.isDirectory()) {
+        target = path.join(target, "index.html");
+        stat = await fsStat(target).catch(() => null);
+    }
+    if (!stat?.isFile()) {
+        // SPA fallback — only for extension-less paths, so a missing asset stays a 404.
+        if (path.extname(target)) return false;
+        target = path.join(root, "index.html");
+        stat = await fsStat(target).catch(() => null);
+        if (!stat?.isFile()) return false;
+    }
+
+    const ext = path.extname(target).toLowerCase();
+    const type = WEB_MIME[ext] || "application/octet-stream";
+    const cache = ext === ".html" ? "no-store" : "public, max-age=3600";
+
+    if (ext === ".html") {
+        const raw = await fsReadFile(target, "utf8");
+        const boot =
+            `<script>window.__CWSP_CONTROL_AUTH__=${JSON.stringify({
+                port: auth.port,
+                key: auth.key
+            })};</script>`;
+        const html = raw.includes("</head>")
+            ? raw.replace("</head>", `${boot}</head>`)
+            : boot + raw;
+        res.writeHead(200, {
+            "Content-Type": type,
+            "Cache-Control": cache,
+            "Content-Length": String(Buffer.byteLength(html))
+        });
+        if (method === "HEAD") {
+            res.end();
+            return true;
+        }
+        res.end(html);
+        return true;
+    }
+
+    res.writeHead(200, {
+        "Content-Type": type,
+        "Cache-Control": cache,
+        "Content-Length": String(stat.size)
+    });
+    if (method === "HEAD") {
+        res.end();
+        return true;
+    }
+    const stream = createReadStream(target);
+    stream.on("error", () => {
+        try {
+            res.destroy();
+        } catch {
+            /* */
+        }
+    });
+    stream.pipe(res);
+    return true;
+}
+
+/*
+ * Clipboard-prompt event bus (SSE fan-out to browser/PWA clients).
+ *
+ * WHY: Document Picture-in-Picture `requestWindow()` throws NotAllowedError without
+ * transient activation, and a clipboard prompt is raised asynchronously by the Node
+ * hub. Polling every 800 ms meant the page only learned about a prompt after the
+ * auto-dismiss window was already running. With a push bus the page can prepare the
+ * PiP surface immediately.
+ * INVARIANT: one subscriber set per control server; every unsubscribe must be called
+ * on client disconnect or the socket set leaks.
+ */
+type PromptEventName = "prompt" | "prompt-cleared";
+type PromptEventListener = (event: PromptEventName, payload: unknown) => void;
+const promptEventListeners = new Set<PromptEventListener>();
+
+/** Publish a prompt event to every connected browser client. */
+export function publishPromptEvent(event: PromptEventName, payload: unknown): void {
+    for (const listener of [...promptEventListeners]) {
+        try {
+            listener(event, payload);
+        } catch {
+            /* one broken client must not stop the others */
+        }
+    }
+}
+
+/** Subscribe to prompt events; returns the unsubscribe function. */
+export function subscribePromptEvents(listener: PromptEventListener): () => void {
+    promptEventListeners.add(listener);
+    return () => {
+        promptEventListeners.delete(listener);
+    };
+}
+
 export async function createNeutralinoControlServer(
     options: CreateNeutralinoControlOptions
 ): Promise<NeutralinoControlServer> {
@@ -396,6 +552,7 @@ export async function createNeutralinoControlServer(
         : randomBytes(32).toString("hex");
     const { backend } = options;
     const shellMeta = options.shellMeta ?? {};
+    const webRoot = options.webRoot ? path.resolve(options.webRoot) : null;
 
     // WHY: HMAC seed = Control public token (regenerable), not ecosystem WS token.
     // Desk loopback API key remains `key` for Neutralino WebView; publicToken is separate pairing cred.
@@ -481,6 +638,31 @@ export async function createNeutralinoControlServer(
 
             const url = new URL(req.url ?? "/", `http://${host}`);
             const pathName = url.pathname;
+
+            // --- PWA static assets (loopback only, no desk key) ------------
+            // WHY: a browser cannot send X-API-Key on a document request, so the page
+            // itself is served without the key gate and the key is injected into the
+            // HTML instead. Loopback-only: a LAN-bound server must never hand it out.
+            if (
+                webRoot &&
+                !pathName.startsWith("/service/") &&
+                !pathName.startsWith("/neutralino/")
+            ) {
+                const remote = String(req.socket.remoteAddress || "");
+                const isLoopback =
+                    remote === "127.0.0.1" ||
+                    remote === "::1" ||
+                    remote === "::ffff:127.0.0.1";
+                if (!isLoopback) {
+                    replyJson(403, { error: "Loopback only" }, true);
+                    return;
+                }
+                const served = await serveWebAsset(res, req.method, pathName, webRoot, {
+                    port: Number(req.socket.localPort) || 0,
+                    key
+                });
+                if (served) return;
+            }
 
             // --- pairing (no desk key / session required) -----------------
             if (pathName === "/service/pair/hello" && (req.method === "GET" || req.method === "HEAD")) {
@@ -660,6 +842,67 @@ export async function createNeutralinoControlServer(
                     /* ignore */
                 }
                 replyJson(200, { ok: true, ...pairingDisplayPayload() });
+                return;
+            }
+
+            // --- clipboard prompt event bus (SSE) — BEFORE X-API-Key header gate
+            // WHY: EventSource cannot set X-API-Key, so it authenticates with ?key= —
+            // same precedent as the history image preview below.
+            // WHY a push bus at all: Document Picture-in-Picture `requestWindow()`
+            // requires transient activation, and a clipboard prompt arrives
+            // ASYNCHRONOUSLY from the Node hub with no gesture. Polling meant the
+            // prompt could never be answered in time; the page now learns about a
+            // prompt the instant the hub raises one and can arm the gesture it needs.
+            // INVARIANT: loopback-only. This streams live clipboard previews.
+            if (pathName === "/service/clipboard-prompt/events") {
+                if (req.method !== "GET") {
+                    replyJson(405, { error: "Method not allowed" });
+                    return;
+                }
+                const qKey = String(url.searchParams.get("key") || "").trim();
+                if (!checkKey(key, req.headers["x-api-key"]) && !checkKey(key, qKey)) {
+                    replyJson(401, { error: "Unauthorized" });
+                    return;
+                }
+                const remote = String(req.socket.remoteAddress || "");
+                const isLoopback =
+                    remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+                if (!isLoopback) {
+                    replyJson(403, { error: "Loopback only" }, true);
+                    return;
+                }
+                res.writeHead(200, {
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Cache-Control": "no-store, no-transform",
+                    Connection: "keep-alive",
+                    "X-Accel-Buffering": "no"
+                });
+                res.write(": connected\n\n");
+                const send = (event: string, payload: unknown): void => {
+                    try {
+                        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+                    } catch {
+                        /* client gone — cleanup handles it */
+                    }
+                };
+                const unsubscribe = subscribePromptEvents((event, payload) => send(event, payload));
+                const keepAlive = setInterval(() => {
+                    try {
+                        res.write(": ping\n\n");
+                    } catch {
+                        /* client gone */
+                    }
+                }, 20_000);
+                const cleanup = (): void => {
+                    clearInterval(keepAlive);
+                    try {
+                        unsubscribe();
+                    } catch {
+                        /* */
+                    }
+                };
+                req.on("close", cleanup);
+                req.on("error", cleanup);
                 return;
             }
 

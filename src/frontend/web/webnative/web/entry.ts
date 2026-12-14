@@ -18,6 +18,8 @@ import {
     registerSettingsSyncArm,
     type SettingsSyncArm
 } from "./settings/ts/settings-sync-adapter";
+import { setupPwaInstall } from "./pwa-install";
+import { startClipboardPrompt } from "./clipboard-prompt/index";
 
 const enabledViews = ["minimal", "network", "settings", "history"] as const;
 
@@ -194,6 +196,14 @@ async function boot(): Promise<void> {
     registerArm(auth);
     refreshControlAuthInBackground();
     await bootMinimal(document.body, "network");
+    // WHY: mount after the shell so the install affordance floats above it, and so a
+    // failed shell boot still leaves the page usable. It renders nothing until a real
+    // installation mechanism exists.
+    setupPwaInstall();
+    // WHY: the clipboard prompt used to be a separate Neutralino process; in the PWA it
+    // is an in-page overlay with an optional Document PiP surface, driven by the SSE
+    // prompt bus so a prompt is actionable the moment the hub raises it.
+    startClipboardPrompt();
     // Best-effort: sync tokens after shell mounts (IndexedDB/settings may be ready).
     void syncClipboardHubCredentials(auth);
 }

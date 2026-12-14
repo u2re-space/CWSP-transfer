@@ -178,13 +178,21 @@ export function readNeutralinoAuth(explicit?: NeutralinoAuth | null): Neutralino
         const g = globalThis as unknown as {
             __NEUTRALINO_AUTH__?: NeutralinoAuth;
             __WEBNATIVE_AUTH__?: NeutralinoAuth;
+            /**
+             * Injected by the Node control server into the served index.html when the
+             * PWA frontend is hosted by the backend itself (CWSP_WEB_ROOT). This is the
+             * browser equivalent of the Neutralino auth globals — a browser cannot read
+             * NL_PATH/.tmp/cwsp-control-auth.json.
+             */
+            __CWSP_CONTROL_AUTH__?: NeutralinoAuth;
             NL_PORT?: number | string;
         };
         if (explicit && typeof explicit.port === "number") {
             if (isLikelyControlPort(explicit.port, g.NL_PORT)) return explicit;
             return null;
         }
-        const injected = g.__NEUTRALINO_AUTH__ || g.__WEBNATIVE_AUTH__;
+        const injected =
+            g.__CWSP_CONTROL_AUTH__ || g.__NEUTRALINO_AUTH__ || g.__WEBNATIVE_AUTH__;
         if (injected && typeof injected.port === "number") {
             if (isLikelyControlPort(injected.port, g.NL_PORT)) return injected;
             return null;

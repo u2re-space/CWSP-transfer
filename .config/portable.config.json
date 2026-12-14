@@ -1,0 +1,47 @@
+{
+  "core": {
+    "mode": "endpoint",
+    "roles": [
+      "endpoint",
+      "requestor-initiated",
+      "responser-initiated"
+    ],
+    "bridge": {
+      "enabled": true,
+      "mode": "active",
+      "endpoints": [],
+      "preconnect": {
+        "enabled": true,
+        "targets": [],
+        "reconnectMs": 1000
+      }
+    },
+    "endpointIDs": {},
+    "ops": {
+      "httpTargets": [],
+      "allowUnencrypted": false,
+      "allowInsecureTls": true,
+      "logLevel": "info",
+      "hubUrl": "https://192.168.0.200:8434/"
+    }
+  },
+  "shell": {
+    "clipboardOutboundMode": "auto",
+    "clipboardInboundMode": "auto",
+    "clipboardOutboundShowErase": true,
+    "clipboardInboundShowUndo": true,
+    "clipboardPromptDismissMs": 10000,
+    "filesShareDestinationIds": "",
+    "filesAllowShareToAll": false,
+    "filesOpenForShareMode": "auto",
+    "filesInboundMode": "ask",
+    "filesByteTransport": "auto",
+    "filesLandingMode": "app",
+    "filesIncomingDir": "",
+    "filesAskDirEveryTime": true,
+    "filesStagingRoot": "app",
+    "acceptInboundFilesData": true,
+    "filesCopyOnReceive": true,
+    "controlPublicToken": "cwsp-pub-188aae30dac731424243f3f4428a975782af"
+  }
+}

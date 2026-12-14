@@ -4,10 +4,49 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=overlays-content" />
     <meta name="color-scheme" content="light dark" />
-    <title>CWSP WebNative</title>
+    <title>CWSP Transfer</title>
+    <!--
+      FIND:cwsp-pwa
+      WHY INLINE, BEFORE THE MODULE: modules evaluate depth-first, so `ecosystem-skus`
+      runs `ensureCwspSkuFromLocation()` at MODULE SCOPE — before the entry body calls
+      markNeutralinoBoot(). At that moment the markers were still unset, the host looked
+      like plain loopback, and `data-cwsp-sku` got stamped "launcher". That made
+      resolveSettingsShellProfile() return "environment" and pruneBuiltInSettingsTabs()
+      deleted the CWSP / Server / AI / MCP / Instructions tabs — the settings sections
+      were missing even though the guards were present in the bundle.
+      INVARIANT: these two markers must exist before ANY module is evaluated.
+    -->
+    <script>
+      window.__CWS_NEUTRALINO_BOOT__ = true;
+      window.__CWS_WEBNATIVE_BOOT__ = true;
+    </script>
+    <!--
+      FIND:cwsp-pwa
+      WHY: Chrome only offers "Install app" when the document links a manifest and a
+      service worker with a fetch handler registers. Without these two lines the page is
+      just a site — no install icon, no standalone window, no Window Controls Overlay.
+      INVARIANT: manifest must be same-origin and inside `scope` ("./").
+      INVARIANT: register the worker on load, never inline — the control server injects
+      `__CWSP_CONTROL_AUTH__` into this document and the SW must not shadow it.
+    -->
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <meta name="theme-color" content="#12141a" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="./icons/icon.png" />
   </head>
   <body>
     <!-- WHY: static WebNative shell boots minimal+network+settings (AirPad disabled). -->
     <script type="module" src="./entry.ts"></script>
+    <script>
+      // WHY: registration must not block first paint, and must be scoped to this origin.
+      if ("serviceWorker" in navigator) {
+        window.addEventListener("load", function () {
+          navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(function (error) {
+            console.warn("[cwsp-pwa] service worker registration failed", error);
+          });
+        });
+      }
+    </script>
   </body>
 </html>

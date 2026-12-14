@@ -178,6 +178,16 @@ body[data-cwsp-prompt-surface] {
   justify-content: center;
 }
 .cwsp-prompt__image img { max-width: 100%; max-height: 100%; border-radius: 4px; object-fit: contain; }
+.cwsp-prompt__image img[hidden], .cwsp-prompt__nothumb[hidden] { display: none; }
+.cwsp-prompt__nothumb {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px dashed var(--cwsp-prompt-border);
+  border-radius: 6px;
+  color: var(--cwsp-prompt-muted);
+  font-size: 11px;
+  text-align: center;
+}
 .cwsp-prompt__actions { display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
 .cwsp-prompt__btn {
   appearance: none;
@@ -337,7 +347,13 @@ export function createPromptSurface(
     imageWrap.hidden = true;
     const thumb = doc.createElement("img");
     thumb.alt = "clipboard image";
-    imageWrap.append(thumb);
+    // WHY: an <img> without src renders a broken-image glyph. When the hub cannot
+    // inline the preview (asset too large) show an explicit placeholder instead.
+    const noThumb = doc.createElement("p");
+    noThumb.className = "cwsp-prompt__nothumb";
+    noThumb.textContent = "Image preview unavailable";
+    noThumb.hidden = true;
+    imageWrap.append(thumb, noThumb);
 
     body.append(textWrap, imageWrap);
 
@@ -455,8 +471,11 @@ export function createPromptSurface(
             renderedFingerprint = nextFingerprint;
             if (isNew) spoiler.setAttribute("aria-expanded", "false");
 
+            // WHY: hasImage alone is not enough — the hub may hold an asset it cannot
+            // inline. Show the frame only when there is a real preview, otherwise the
+            // placeholder; never an <img> with no src.
+            const thumbSrc = state.hasImage ? String(state.imageThumbDataUrl ?? "").trim() : "";
             imageWrap.hidden = !state.hasImage;
-            const thumbSrc = state.hasImage ? (state.imageThumbDataUrl ?? "") : "";
             if (thumbSrc !== renderedThumb) {
                 renderedThumb = thumbSrc;
                 if (thumbSrc) {
@@ -465,6 +484,8 @@ export function createPromptSurface(
                     thumb.removeAttribute("src");
                 }
             }
+            noThumb.hidden = !state.hasImage || Boolean(thumbSrc);
+            thumb.hidden = !thumbSrc;
 
             // WHY: prefer the full loopback `text` over the truncated preview.
             openUrl =

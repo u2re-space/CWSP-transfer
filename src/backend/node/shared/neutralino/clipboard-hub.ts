@@ -831,6 +831,8 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
     let reconnectAttempt = 0;
+    /** Consecutive 4001 rejects — reset on any successful open. */
+    let authRejectCount = 0;
     /** Absolute ms — after 4001, delay reconnect until this time. */
     let authBackoffUntil = 0;
     let lastPushText = "";
@@ -1197,13 +1199,18 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
     /** Convert internal hold to public state for the popup UI / control RPC. */
     const holdToState = (hold: ClipboardPromptHold): ClipboardPromptState => {
         const hasImage = Boolean(hold.asset?.data);
-        const bareLen = String(hold.asset?.data || "").length;
-        // Prefer temp PNG path for WinForms; skip inline when path works so GET
-        // stays small (TimeoutSec 1 on toast) and popups stay responsive.
+        // WHY inline ALWAYS (not only when the file write failed): the only consumer that
+        // needed a temp PNG was the WinForms toast, which is gone. Emitting the data URL
+        // only when the file write failed left hasImage=true with an EMPTY thumb, so the
+        // prompt UI rendered a broken <img> — that is the "preview always broken" bug.
+        // The path is still materialized because the History bridge reads it.
+        const bare = String(hold.asset?.data || "")
+            .replace(/^data:[^;]+;base64,/i, "")
+            .replace(/\s/g, "");
         const imageThumbPath = hasImage ? materializePromptThumb(hold) : "";
         const imageThumbDataUrl =
-            hasImage && !imageThumbPath && bareLen > 0 && bareLen < 120_000
-                ? `data:image/png;base64,${hold.asset!.data}`
+            hasImage && bare.length > 0 && bare.length < 120_000
+                ? `data:image/png;base64,${bare}`
                 : "";
         return {
             id: hold.id,
@@ -2816,6 +2823,11 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
         if (opts?.authReject) {
             authBackoffUntil = Date.now() + AUTH_RECONNECT_MS;
             delay = Math.max(delay, AUTH_RECONNECT_MS);
+            // WHY: after giving up, slow the probe to 5 min — a token change is
+            // applied through settings, not through a reconnect loop.
+            if (authRejectCount >= AUTH_REJECT_GIVE_UP_AFTER) {
+                delay = Math.max(delay, AUTH_RECONNECT_MS * 10);
+            }
             lastError = lastError || "clipboard-hub: invalid credentials (4001)";
         } else if (authBackoffUntil > Date.now()) {
             delay = Math.max(delay, authBackoffUntil - Date.now());
@@ -2823,6 +2835,32 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
         reconnectTimer = setTimeout(() => {
             void connect();
         }, delay);
+    };
+
+    /**
+     * WHY: a 4001 storm is not a transient outage — retrying forever just spams the
+     * gateway and fills the log with identical lines. The desk had no ecosystem token,
+     * so every reconnect failed the same way and the hub never went quiet.
+     * INVARIANT: this is a pause, not a permanent stop — a token written later
+     * (Settings save / POST /service/clipboard-hub) must still bring the hub back.
+     */
+    const AUTH_REJECT_GIVE_UP_AFTER = 5;
+    const noteAuthReject = (): void => {
+        authRejectCount += 1;
+        if (authRejectCount === AUTH_REJECT_GIVE_UP_AFTER) {
+            console.warn(
+                JSON.stringify({
+                    channel: "cwsp-clipboard-hub",
+                    event: "auth-give-up",
+                    localId,
+                    rejects: authRejectCount,
+                    note: "gateway keeps closing with 4001 — set the ecosystem token in Settings, then it retries automatically"
+                })
+            );
+        }
+    };
+    const clearAuthRejects = (): void => {
+        authRejectCount = 0;
     };
 
     const connect = async (): Promise<void> => {
@@ -2925,6 +2963,9 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
             reconnectAttempt = 0;
             authBackoffUntil = 0;
             lastError = "";
+            // WHY: a successful open means the credentials are finally good — drop the
+            // give-up state so the next outage backs off from zero again.
+            clearAuthRejects();
             console.log(
                 JSON.stringify({
                     channel: "cwsp-clipboard-hub",
@@ -3025,6 +3066,8 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
                     if (!authReject) {
                         advanceHubCandidate(lastHubCandidates, hubCandidateIndex, "closed");
                     }
+                    if (authReject) noteAuthReject();
+                    else clearAuthRejects();
                     scheduleReconnect({ authReject });
                     // WHY: hub down — warm lan-direct peer Control /ws for autonomy.
                     if (!authReject) {

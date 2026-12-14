@@ -765,6 +765,62 @@ export async function resolve(specifier, context, nextResolve) {
     );
 }
 
+/**
+ * Concatenate every PUBLIC root CA found under runtime/https/* into one PEM.
+ *
+ * WHY: Node trusts only its bundled roots, so a private CA is rejected even when the
+ * OS knows it — and `--use-system-ca` cannot cover a CA the OS does not know either.
+ * `NODE_EXTRA_CA_CERTS` accepts ONE file, and the folders hold DIFFERENT CAs
+ * (`local/` = mkcert LAN CA for the gateway, `private/` = public *.u2re.space CA),
+ * so they have to be concatenated, not picked.
+ * INVARIANT: only `rootCA.pem` / `rootCA.crt` are read — never a private key.
+ */
+function writeCaBundle(backendNodeDir) {
+    const httpsRoots = [
+        path.resolve(ROOT, "..", "..", "runtime", "https"),
+        path.join(ROOT, "runtime", "https")
+    ];
+
+    const seen = new Set();
+    const parts = [];
+    for (const root of httpsRoots) {
+        if (!fs.existsSync(root)) continue;
+        for (const name of fs.readdirSync(root)) {
+            const dir = path.join(root, name);
+            let stat;
+            try {
+                stat = fs.statSync(dir);
+            } catch {
+                continue;
+            }
+            if (!stat.isDirectory()) continue;
+            for (const file of ["rootCA.pem", "rootCA.crt"]) {
+                const candidate = path.join(dir, file);
+                if (!fs.existsSync(candidate)) continue;
+                let text;
+                try {
+                    text = fs.readFileSync(candidate, "utf8");
+                } catch {
+                    continue;
+                }
+                if (!text.includes("BEGIN CERTIFICATE")) continue;
+                if (seen.has(text)) continue;
+                seen.add(text);
+                parts.push(`# ${name}/${file}\n${text.trim()}\n`);
+            }
+        }
+    }
+
+    const dest = path.join(backendNodeDir, "ca-bundle.pem");
+    if (!parts.length) {
+        if (fs.existsSync(dest)) fs.rmSync(dest);
+        console.warn("[build:neutralino] no rootCA found under runtime/https — ca-bundle.pem skipped");
+        return;
+    }
+    fs.writeFileSync(dest, parts.join("\n"), "utf8");
+    console.log(`[build:neutralino] ca-bundle.pem ← ${parts.length} root CA(s)`);
+}
+
 function writePackagedRunBackend(backendNodeDir) {
     const content = `#!/usr/bin/env node
 /*
@@ -776,7 +832,7 @@ function writePackagedRunBackend(backendNodeDir) {
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = path.resolve(HERE, "..", "..");
@@ -800,10 +856,40 @@ const args = [
     "--import",
     pathToFileURL(LOADER).href,
     "--experimental-strip-types",
+    // WHY: without this Node uses only its bundled roots, so a CA that IS in the
+    // remote system's trust store is still rejected — the app did not inherit the
+    // host SSL setup. --use-system-ca (Node >= 22.15) adds the OS store on top.
+    // CWSP_ALLOW_INSECURE_TLS=1 still relaxes the fleet self-signed certs.
+    "--use-system-ca",
     ENTRY
 ];
 
 console.log("[cwsp-backend] starting", process.execPath, args.join(" "));
+// WHY: Node trusts only its bundled roots, so a private CA that lives in the repo
+// (runtime/https/*/rootCA.pem) is rejected — the app did not inherit the host SSL
+// setup, and --use-system-ca cannot cover a CA the OS does not know either.
+// NODE_EXTRA_CA_CERTS adds it on top. Only the PUBLIC CA certificate is used; no key
+// is ever read. Set CWSP_EXTRA_CA=0 to opt out, or point it at an explicit .pem.
+const CA_CANDIDATES = [
+    process.env.CWSP_EXTRA_CA,
+    // Staged by scripts/build-neutralino.mjs — all public root CAs concatenated.
+    path.join(HERE, "ca-bundle.pem"),
+    path.join(PACKAGE_ROOT, "https", "rootCA.pem"),
+    path.join(PACKAGE_ROOT, "runtime", "https", "local", "rootCA.pem")
+].filter(Boolean);
+
+const extraCa =
+    process.env.CWSP_EXTRA_CA === "0"
+        ? ""
+        : CA_CANDIDATES.find((candidate) => fs.existsSync(candidate)) || "";
+
+if (extraCa) {
+    process.env.NODE_EXTRA_CA_CERTS = extraCa;
+    console.log("[cwsp-backend] NODE_EXTRA_CA_CERTS =", extraCa);
+} else {
+    console.log("[cwsp-backend] no rootCA.pem found — relying on --use-system-ca only");
+}
+
 const child = spawn(process.execPath, args, {
     cwd: HERE,
     env: process.env,
@@ -996,6 +1082,7 @@ function packageNodeBackend(packageRoot) {
         );
     }
 
+    writeCaBundle(backendNodeDir);
     writePackagedResolveAliases(backendNodeDir);
     writePackagedRunBackend(backendNodeDir);
     writePackagedBackendPackageJson(backendNodeDir);
