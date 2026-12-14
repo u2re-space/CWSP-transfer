@@ -1,6 +1,6 @@
 {
     "name": "cwsp-reborn",
-    "version": "0.0.248",
+    "version": "0.0.249",
     "private": true,
     "type": "module",
     "scripts": {
@@ -77,7 +77,9 @@
         "phone:ws-e2:208": "node scripts/phone-ws-e2.mjs --serial 192.168.0.208:5555 --client-id L-208",
         "phone:ws-e2:210": "node scripts/phone-ws-e2.mjs --serial 192.168.0.210:5555 --client-id L-210",
         "publish:apk": "node scripts/publish-android-apk.mjs",
-        "publish:apk:200": "node scripts/publish-android-apk.mjs --remote"
+        "publish:apk:200": "node scripts/publish-android-apk.mjs --remote",
+        "deploy:110:pwa": "node scripts/deploy-runtime.mjs --target 110 --runtime pwa",
+        "deploy:110:pwa:fast": "node scripts/deploy-runtime.mjs --target 110 --runtime pwa --skip-build"
     },
     "dependencies": {
         "@capacitor/android": ">=8.5.1",
