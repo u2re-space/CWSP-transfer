@@ -55,6 +55,7 @@ import {
     buildFilesBlobUrl,
     getFilesBlobOpen,
     detectLanIpv4,
+    listLanIpv4Candidates,
     resolveGatewayHttpBase
 } from "../shared/neutralino/files-blob-store.ts";
 import {
@@ -1165,6 +1166,8 @@ export async function main(): Promise<void> {
         packageRoot,
         controlPort: 8434,
         lanHost: () => detectLanIpv4() || lanHostFromLocalId(localId),
+        // WHY: tethering / other Wi‑Fi / VPN interfaces must be announced too.
+        lanHosts: () => listLanIpv4Candidates(),
         getPeerIds: async () => {
             const settingsSnap = (await runtime.settings.get()) as Record<string, unknown>;
             return resolveFilesDestinations(settingsSnap, localId);

@@ -853,7 +853,8 @@ public final class CwspWsClient {
             final String what = resolveInboundWhat(packet);
             // WHY: path-capability mesh announces share /ws — never clipboard/files UI.
             if (PathCapabilityMesh.WHAT.equals(what)
-                    || "network.pathCapability".equals(what)) {
+                    || "network.pathCapability".equals(what)
+                    || PathCapabilityMesh.PEER_REGISTRY_WHAT.equals(what)) {
                 PathCapabilityMesh.handleInbound(packet);
                 return;
             }

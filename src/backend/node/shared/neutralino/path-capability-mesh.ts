@@ -23,10 +23,13 @@ import {
     NETWORK_WHAT_PEER_REGISTRY,
     PATH_CAPABILITY_DEFAULT_TTL_MS,
     buildPathCapabilityPacket,
+    buildPeerRegistryAskPacket,
     createPathCapabilityCache,
+    isPrivateLanHost,
     lanHostFromPeerId,
     listLanDirectUpPeerIds,
     mergePeerEndpointMaps,
+    orderedDialCandidates,
     parsePathCapabilityPayload,
     parsePeerRegistryPayload,
     peerEndpointsFromCache,
@@ -118,6 +121,8 @@ export interface PathCapabilityMeshOptions {
     /** Local Control listen port (default 8434 / 29110 desk often uses 29110). */
     controlPort?: number;
     lanHost?: () => string | null | Promise<string | null>;
+    /** All own IPv4 candidates to announce (tethering / other Wi‑Fi / VPN). */
+    lanHosts?: () => string[] | Promise<string[]>;
     /** Portable package root; enables .data/peer-endpoints.json durability. */
     packageRoot?: string;
     intervalMs?: number;
@@ -134,21 +139,26 @@ function trimOrigin(raw: string): string {
     return String(raw || "").trim().replace(/\/+$/, "");
 }
 
+/** Bound the probe work a single peer can cause. */
+const MAX_DIRECT_PROBE_ORIGINS = 4;
+
 function advertisedSelfEndpoints(
     localId: string,
-    lanHost: string | undefined,
+    lanHosts: readonly string[],
     controlPort: number,
     timestamp: number,
 ): PeerEndpoint[] {
     const endpoints: PeerEndpoint[] = [];
-    const localHost = String(lanHost || "").trim();
-    if (localHost) {
-        const origin = /^https?:\/\//i.test(localHost)
-            ? trimOrigin(localHost)
-            : `http://${localHost}:${controlPort}`;
+    for (const raw of lanHosts) {
+        const host = String(raw || "").trim();
+        if (!host) continue;
+        const origin = /^https?:\/\//i.test(host)
+            ? trimOrigin(host)
+            : `http://${host}:${controlPort}`;
         endpoints.push({
             toId: localId,
-            class: "lan-direct",
+            // A public own address is a WAN route, not a LAN one.
+            class: isPrivateLanHost(new URL(origin).hostname) ? "lan-direct" : "wan-direct",
             origin,
             verified: false,
             source: "self",
@@ -312,29 +322,53 @@ async function probeLanDirectIdentity(toId: string, origin: string): Promise<Pat
     return base;
 }
 
-/** Cap Control :8434; Neu desk Control/blobs :29110. Prefer identity-verified hello. */
-async function probeLanDirectMultiPort(toId: string, host: string): Promise<PathProbeResult> {
-    const isDesk =
-        host === "192.168.0.110" ||
-        toId === "L-110" ||
-        /^L-192\.168\.0\.110$/i.test(toId);
-    const ports = isDesk ? [8434, 29110] : [8434];
+/**
+ * Origins to probe for one peer: what the peer (or the hub registry) announced
+ * first, then the fleet id→IP mapping as a cold fallback. Bounded so a hostile
+ * announce cannot fan out probes.
+ */
+function directProbeOrigins(
+    toId: string,
+    advertised: readonly PeerEndpoint[],
+): Array<{ origin: string; cls: "lan-direct" | "wan-direct" }> {
+    const out: Array<{ origin: string; cls: "lan-direct" | "wan-direct" }> = [];
+    const push = (origin: string, cls: "lan-direct" | "wan-direct"): void => {
+        const o = trimOrigin(origin);
+        if (o && !out.some((entry) => entry.origin === o)) out.push({ origin: o, cls });
+    };
+    for (const candidate of orderedDialCandidates(toId, advertised, { includeUnverified: true })) {
+        push(candidate.origin, candidate.class);
+    }
+    const host = lanHostFromPeerId(toId);
+    if (host) {
+        push(`http://${host}:8434`, "lan-direct");
+        if (host === "192.168.0.110" || toId === "L-110" || /^L-192\.168\.0\.110$/i.test(toId)) {
+            push(`http://${host}:29110`, "lan-direct");
+        }
+    }
+    return out.slice(0, MAX_DIRECT_PROBE_ORIGINS);
+}
+
+/**
+ * Identity-verified hello per origin; a reachability-only hit is cached for
+ * Accept hedging but never marked verified (dial must not trust it alone).
+ */
+async function probeLanDirectOrigins(
+    toId: string,
+    origins: ReadonlyArray<{ origin: string; cls: "lan-direct" | "wan-direct" }>,
+): Promise<PathProbeResult> {
     let bestFail: PathProbeResult | null = null;
-    for (const port of ports) {
-        const origin = `http://${host}:${port}`;
+    for (const { origin, cls } of origins) {
         const hello = await probeLanDirectIdentity(toId, origin);
+        hello.class = cls;
         if (hello.ok && hello.verified) return hello;
-        bestFail = hello;
-        // Reachability-only fallback — never mark verified (dial must not trust alone).
-        const lna = await probeOne(toId, "lan-direct", origin, "/lna-probe", "GET", 1_500);
+        const lna = await probeOne(toId, cls, origin, "/lna-probe", "GET", 1_500);
         if (lna.ok) {
             lna.verified = false;
             lna.source = "probe";
-            // Prefer identity fail over unverified reachability for dial maps;
-            // still cache reachability so Accept can hedge.
             return lna;
         }
-        bestFail = lna;
+        bestFail = hello;
     }
     return (
         bestFail || {
@@ -342,7 +376,7 @@ async function probeLanDirectMultiPort(toId: string, host: string): Promise<Path
             class: "lan-direct",
             ok: false,
             error: "unreachable",
-            origin: `http://${host}:8434`,
+            origin: origins[0]?.origin || "",
             ts: Date.now(),
         }
     );
@@ -358,6 +392,24 @@ export function startPathCapabilityMesh(options: PathCapabilityMeshOptions): Pat
     let timer: ReturnType<typeof setInterval> | null = null;
     let stopped = false;
     let running = false;
+
+    /**
+     * Every own address worth announcing: explicit candidates first, then the
+     * legacy single lanHost, then the fleet id→IP mapping as a last resort.
+     */
+    const resolveLocalLanHosts = async (localId: string): Promise<string[]> => {
+        const hosts: string[] = [];
+        const push = (value: unknown): void => {
+            const host = String(value || "").trim();
+            if (host && !hosts.includes(host)) hosts.push(host);
+        };
+        if (options.lanHosts) {
+            for (const host of await options.lanHosts()) push(host);
+        }
+        if (options.lanHost) push(await options.lanHost());
+        if (!hosts.length) push(lanHostFromPeerId(localId));
+        return hosts;
+    };
 
     const refresh = async (reason = "manual"): Promise<void> => {
         if (stopped || running) return;
@@ -381,14 +433,10 @@ export function startPathCapabilityMesh(options: PathCapabilityMeshOptions): Pat
             const wanGw = trimOrigin(gw.wan || `https://${FLEET_WAN_GW_FALLBACK}:8434`);
 
             const peerList = [...peerIds].slice(0, 12);
-            const directTasks: Promise<PathProbeResult>[] = [];
-            for (const toId of peerList) {
-                const host = lanHostFromPeerId(toId);
-                if (host) {
-                    // WHY: Cap :8434 + Neu desk :29110 — either counts as lan-direct.
-                    directTasks.push(probeLanDirectMultiPort(toId, host));
-                }
-            }
+            const advertised = getPeerEndpointStore();
+            const directTasks: Promise<PathProbeResult>[] = peerList.map((toId) =>
+                probeLanDirectOrigins(toId, directProbeOrigins(toId, advertised)),
+            );
             // WHY: cheap oracles — one lna-probe per gateway, then fan-out to peer toIds
             // so announce shape matches Cap/UI (per-peer lan-gateway / wan-gateway).
             const [lanGwProbe, wanGwProbe, ...directResults] = await Promise.all([
@@ -429,14 +477,12 @@ export function startPathCapabilityMesh(options: PathCapabilityMeshOptions): Pat
                 cache.set(wg, PATH_CAPABILITY_DEFAULT_TTL_MS);
             }
 
-            const lanHost =
-                (options.lanHost ? await options.lanHost() : null)
-                || lanHostFromPeerId(localId)
-                || undefined;
+            const lanHosts = await resolveLocalLanHosts(localId);
+            const lanHost = lanHosts[0];
             const timestamp = Date.now();
             const localEndpoints = advertisedSelfEndpoints(
                 localId,
-                lanHost,
+                lanHosts,
                 options.controlPort ?? 8434,
                 timestamp,
             );
@@ -489,6 +535,15 @@ export function startPathCapabilityMesh(options: PathCapabilityMeshOptions): Pat
                             note: "no hub/peer socket; cache still updated",
                         }),
                     );
+                } else {
+                    // Hub-mediated exchange: ask which origins other peers announced.
+                    const ask = buildPeerRegistryAskPacket({
+                        sender: localId,
+                        uuid: randomUUID(),
+                        timestamp: Date.now(),
+                        peerIds: peerList,
+                    });
+                    await options.sendPacket(ask as unknown as Record<string, unknown>);
                 }
             } catch (e) {
                 console.warn(
@@ -509,7 +564,7 @@ export function startPathCapabilityMesh(options: PathCapabilityMeshOptions): Pat
         void refresh("interval");
     }, intervalMs + jitter);
 
-    const handleInbound = (packet: Record<string, unknown>): void => {
+    const handleInbound = async (packet: Record<string, unknown>): Promise<void> => {
         const what = String(packet.what || packet.type || "").trim();
         const carrier =
             packet.payload && typeof packet.payload === "object"
@@ -557,7 +612,7 @@ export function startPathCapabilityMesh(options: PathCapabilityMeshOptions): Pat
             const timestamp = Date.now();
             const localEndpoints = advertisedSelfEndpoints(
                 localId,
-                lanHostFromPeerId(localId) || undefined,
+                await resolveLocalLanHosts(localId).catch(() => []),
                 options.controlPort ?? 8434,
                 timestamp,
             );

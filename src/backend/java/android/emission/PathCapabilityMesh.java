@@ -67,7 +67,17 @@ public final class PathCapabilityMesh {
             "L-110", "L-196", "L-208", "L-210"
     };
 
+    /** Hub-mediated address exchange (mirrors cwsp-shared NETWORK_WHAT_PEER_REGISTRY). */
+    public static final String PEER_REGISTRY_WHAT = "network:peerRegistry";
+    /** Max announced endpoints kept per peer (mirrors cwsp-shared). */
+    public static final int MAX_PEER_ENDPOINTS_PER_PEER = 8;
+    /** Bound the probe work one peer can cause. */
+    private static final int MAX_DIRECT_PROBE_ORIGINS = 4;
+    private static final long ADVERTISED_TTL_MS = 10L * 60L * 1000L;
+
     private static final ConcurrentHashMap<String, CacheEntry> CACHE = new ConcurrentHashMap<>();
+    /** Unverified origins peers announced for themselves (self / hub registry). */
+    private static final ConcurrentHashMap<String, Advertised> ADVERTISED = new ConcurrentHashMap<>();
     private static final AtomicBoolean REFRESHING = new AtomicBoolean(false);
     private static final AtomicBoolean PERSISTED_ENDPOINTS_LOADED = new AtomicBoolean(false);
     private static final ExecutorService EXEC = Executors.newSingleThreadExecutor(r -> {
@@ -82,6 +92,91 @@ public final class PathCapabilityMesh {
     private static volatile CwspWsClient wsClient;
 
     private PathCapabilityMesh() {
+    }
+
+    /** One announced direct origin with its route class. */
+    private static final class Origin {
+        final String cls;
+        final String origin;
+
+        Origin(String cls, String origin) {
+            this.cls = cls;
+            this.origin = origin;
+        }
+    }
+
+    private static final class Advertised {
+        final List<Origin> origins;
+        final long ts;
+
+        Advertised(List<Origin> origins, long ts) {
+            this.origins = origins;
+            this.ts = ts;
+        }
+    }
+
+    /** Mirrors cwsp-shared isSafePeerOrigin (pure, unit-tested). */
+    public static boolean isSafePeerOrigin(String origin) {
+        return PeerOriginSafety.isSafePeerOrigin(origin);
+    }
+
+    private static boolean isRfc1918(String host) {
+        return PeerOriginSafety.isRfc1918(host);
+    }
+
+    /**
+     * Every own IPv4 address a peer could dial back, home subnet first.
+     * WHY: tethering (192.168.43.x), other Wi‑Fi (10.x / 172.16-31.x) and VPN
+     * interfaces must all be announced — a single "LAN host" misses them.
+     */
+    public static List<String> listLanIpv4Candidates() {
+        List<String> all = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            if (ifaces == null) return all;
+            while (ifaces.hasMoreElements()) {
+                NetworkInterface nif = ifaces.nextElement();
+                if (nif == null || !nif.isUp() || nif.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = nif.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
+                    String host = a.getHostAddress();
+                    if (host != null) all.add(host);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "listLanIpv4Candidates failed", e);
+        }
+        return PeerOriginSafety.orderLanCandidates(all);
+    }
+
+    /** Remember (sanitized, capped) origins a peer announced for itself. */
+    private static void rememberAdvertised(String toId, List<Origin> origins) {
+        if (toId == null || toId.trim().isEmpty() || origins == null || origins.isEmpty()) return;
+        List<Origin> safe = new ArrayList<>();
+        for (Origin o : origins) {
+            if (o == null || !isSafePeerOrigin(o.origin)) continue;
+            if (!"lan-direct".equals(o.cls) && !"wan-direct".equals(o.cls)) continue;
+            if (safe.size() >= MAX_PEER_ENDPOINTS_PER_PEER) break;
+            safe.add(o);
+        }
+        if (safe.isEmpty()) return;
+        ADVERTISED.put(toId.trim(), new Advertised(safe, System.currentTimeMillis()));
+    }
+
+    private static List<Origin> advertisedOrigins(String toId) {
+        List<Origin> out = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Advertised> entry : ADVERTISED.entrySet()) {
+            if (!samePeerId(entry.getKey(), toId)) continue;
+            if (now - entry.getValue().ts > ADVERTISED_TTL_MS) {
+                ADVERTISED.remove(entry.getKey());
+                continue;
+            }
+            out.addAll(entry.getValue().origins);
+        }
+        return out;
     }
 
     public static void start(Context app, CwspWsClient ws) {
@@ -151,6 +246,8 @@ public final class PathCapabilityMesh {
 
             LinkedHashSet<String> peers = new LinkedHashSet<>();
             Collections.addAll(peers, FLEET_PEERS);
+            // Peers that announced themselves (directly or via the hub registry).
+            for (String advertisedId : ADVERTISED.keySet()) peers.add(advertisedId);
             peers.remove(localId);
             peers.remove(shortId(localId));
             // Cap ~12 peers.
@@ -166,10 +263,9 @@ public final class PathCapabilityMesh {
 
             List<Probe> paths = new ArrayList<>();
             for (String toId : peerList) {
-                String host = FilesOutboundOffer.lanHostFromClientId(toId);
-                if (host == null || host.isEmpty()) continue;
-                // WHY: Cap Control is :8434; Neu desk Control/blobs are :29110.
-                Probe p = probeLanDirect(toId, host);
+                List<Origin> origins = directProbeOrigins(toId);
+                if (origins.isEmpty()) continue;
+                Probe p = probeLanDirectOrigins(toId, origins);
                 paths.add(p);
                 putCache(p);
             }
@@ -205,10 +301,29 @@ public final class PathCapabilityMesh {
                     + " lanDirectDown=" + lanDirectDown
                     + " announce=" + canAnnounce);
 
+            Map<String, Object> packet = buildAnnouncePacket(app, localId, paths);
             if (canAnnounce) {
-                Map<String, Object> packet = buildAnnouncePacket(app, localId, paths);
                 boolean sent = ws.send(packet);
                 Log.i(TAG, "announce sent=" + sent + " paths=" + paths.size());
+                if (sent) {
+                    // Hub-mediated exchange: ask which origins other peers announced.
+                    ws.send(buildPeerRegistryAsk(localId, peerList));
+                }
+            } else {
+                // WHY: with no hub socket a paired phone can still learn our
+                // direct routes over Bluetooth (same CWSP packet, RFCOMM frame).
+                try {
+                    // RFCOMM has no wildcard fan-out — name the known peers; only
+                    // paired ones resolve to a radio target.
+                    Map<String, Object> btPacket = new LinkedHashMap<>(packet);
+                    List<String> btDests = new ArrayList<>(peerList);
+                    btPacket.put("destinations", btDests);
+                    btPacket.put("nodes", btDests);
+                    boolean btSent = BluetoothTransfer.sendPacket(app, btPacket);
+                    Log.i(TAG, "announce over bluetooth sent=" + btSent);
+                } catch (Throwable t) {
+                    Log.d(TAG, "bluetooth announce skipped: " + t.getMessage());
+                }
             }
         } catch (Exception e) {
             Log.w(TAG, "refresh failed reason=" + reason, e);
@@ -273,6 +388,11 @@ public final class PathCapabilityMesh {
     /** Merge inbound announce (remote view) into local cache. */
     public static void handleInbound(Map<String, Object> packet) {
         if (packet == null) return;
+        if (PEER_REGISTRY_WHAT.equals(str(packet.get("what")))
+                || PEER_REGISTRY_WHAT.equals(str(packet.get("type")))) {
+            handleRegistryInbound(packet);
+            return;
+        }
         Object payloadObj = packet.get("payload");
         if (!(payloadObj instanceof Map)) return;
         @SuppressWarnings("unchecked")
@@ -303,6 +423,18 @@ public final class PathCapabilityMesh {
             probe.ts = ts;
             putCache(probe, ttl);
             merged++;
+        }
+        // Self-announced direct origins become probe candidates (unverified).
+        Object endpointsObj = payload.get("endpoints");
+        if (endpointsObj instanceof List) {
+            String fromId = str(payload.get("fromId"));
+            List<Origin> origins = new ArrayList<>();
+            for (Object item : (List<?>) endpointsObj) {
+                if (!(item instanceof Map)) continue;
+                Map<?, ?> ep = (Map<?, ?>) item;
+                origins.add(new Origin(str(ep.get("class")), str(ep.get("origin"))));
+            }
+            rememberAdvertised(fromId, origins);
         }
         persistPeerEndpoints(appCtx);
         Log.i(TAG, "inbound-merged fromId=" + str(payload.get("fromId")) + " pathCount=" + merged);
@@ -416,8 +548,22 @@ public final class PathCapabilityMesh {
             String localId,
             List<Probe> paths
     ) {
-        String lanHost = detectLanIpv4();
+        List<String> lanHosts = listLanIpv4Candidates();
+        String lanHost = lanHosts.isEmpty() ? null : lanHosts.get(0);
         if (lanHost == null) lanHost = FilesOutboundOffer.lanHostFromClientId(localId);
+        long now = System.currentTimeMillis();
+        List<Map<String, Object>> endpointMaps = new ArrayList<>();
+        for (String host : lanHosts) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("toId", localId);
+            // A public own address is a WAN route, not a LAN one.
+            m.put("class", isRfc1918(host) ? "lan-direct" : "wan-direct");
+            m.put("origin", "http://" + host + ":8434");
+            m.put("verified", false);
+            m.put("source", "self");
+            m.put("ts", now);
+            endpointMaps.add(m);
+        }
         List<Map<String, Object>> pathMaps = new ArrayList<>();
         for (Probe p : paths) {
             Map<String, Object> m = new LinkedHashMap<>();
@@ -437,6 +583,7 @@ public final class PathCapabilityMesh {
         payload.put("ts", System.currentTimeMillis());
         payload.put("ttlMs", DEFAULT_TTL_MS);
         payload.put("paths", pathMaps);
+        if (!endpointMaps.isEmpty()) payload.put("endpoints", endpointMaps);
 
         Map<String, Object> packet = new LinkedHashMap<>();
         packet.put("op", "act");
@@ -459,35 +606,115 @@ public final class PathCapabilityMesh {
     }
 
     /**
-     * Probe Cap Control (:8434) and Neu desk Control (:29110).
-     * Prefer identity-verified GET pair/hello?expectId=…
+     * Origins to probe for one peer: what the peer (or the hub registry)
+     * announced first, then the fleet id→IP mapping as a cold fallback.
+     * Bounded so a hostile announce cannot fan out probes.
      */
-    private static Probe probeLanDirect(String toId, String host) {
-        int[] ports = isDeskPeer(toId, host)
-                ? new int[]{8434, 29110}
-                : new int[]{8434};
+    private static List<Origin> directProbeOrigins(String toId) {
+        List<Origin> out = new ArrayList<>();
+        for (Origin advertised : advertisedOrigins(toId)) {
+            if (out.size() >= MAX_DIRECT_PROBE_ORIGINS) return out;
+            boolean dup = false;
+            for (Origin existing : out) {
+                if (existing.origin.equalsIgnoreCase(advertised.origin)) dup = true;
+            }
+            if (!dup) out.add(advertised);
+        }
+        String host = FilesOutboundOffer.lanHostFromClientId(toId);
+        if (host != null && !host.isEmpty()) {
+            int[] ports = isDeskPeer(toId, host) ? new int[]{8434, 29110} : new int[]{8434};
+            for (int port : ports) {
+                if (out.size() >= MAX_DIRECT_PROBE_ORIGINS) break;
+                String origin = "http://" + host + ":" + port;
+                boolean dup = false;
+                for (Origin existing : out) {
+                    if (existing.origin.equalsIgnoreCase(origin)) dup = true;
+                }
+                if (!dup) out.add(new Origin("lan-direct", origin));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Identity-verified hello per origin; a reachability-only hit is cached
+     * for Accept hedging but never marked verified (dial must not trust it).
+     */
+    private static Probe probeLanDirectOrigins(String toId, List<Origin> origins) {
         Probe bestFail = null;
-        for (int port : ports) {
-            String origin = "http://" + host + ":" + port;
-            Probe p = probeIdentityHello(toId, origin, 1_500);
-            if (p.ok && p.verified) return p;
-            bestFail = p;
-            // COMPAT: reachability-only — never verified for dial preference.
-            Probe alt = probe(
-                    toId,
-                    "lan-direct",
-                    origin + "/lna-probe",
-                    "GET",
-                    1_500
-            );
+        for (Origin candidate : origins) {
+            Probe hello = withClass(probeIdentityHello(toId, candidate.origin, 1_500), candidate.cls);
+            if (hello.ok && hello.verified) return hello;
+            Probe alt = probe(toId, candidate.cls, candidate.origin + "/lna-probe", "GET", 1_500);
             if (alt.ok) {
                 alt.verified = false;
                 return alt;
             }
-            if (bestFail == null || alt.rttMs < bestFail.rttMs) bestFail = alt;
+            bestFail = hello;
         }
         return bestFail != null ? bestFail
-                : new Probe(toId, "lan-direct", false, 0, "http://" + host + ":8434", "unreachable");
+                : new Probe(toId, "lan-direct", false, 0,
+                origins.isEmpty() ? "" : origins.get(0).origin, "unreachable");
+    }
+
+    private static Probe withClass(Probe p, String cls) {
+        if (p == null || cls == null || cls.equals(p.routeClass)) return p;
+        Probe copy = new Probe(p.toId, cls, p.ok, p.rttMs, p.origin, p.error);
+        copy.ts = p.ts;
+        copy.verified = p.verified;
+        return copy;
+    }
+
+    /** Hub registry ask (mirrors cwsp-shared buildPeerRegistryAskPacket). */
+    private static Map<String, Object> buildPeerRegistryAsk(String localId, List<String> peerIds) {
+        Map<String, Object> packet = new LinkedHashMap<>();
+        packet.put("op", "ask");
+        packet.put("what", PEER_REGISTRY_WHAT);
+        packet.put("type", PEER_REGISTRY_WHAT);
+        packet.put("purpose", "general");
+        packet.put("sender", localId);
+        packet.put("byId", localId);
+        packet.put("uuid", UUID.randomUUID().toString());
+        packet.put("timestamp", System.currentTimeMillis());
+        List<String> dest = new ArrayList<>();
+        dest.add("*");
+        packet.put("destinations", dest);
+        packet.put("nodes", dest);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("peerIds", peerIds != null && !peerIds.isEmpty() ? peerIds : dest);
+        packet.put("payload", payload);
+        Map<String, Object> flags = new LinkedHashMap<>();
+        flags.put("canonicalV2", true);
+        packet.put("flags", flags);
+        return packet;
+    }
+
+    /** Hub registry answer: remember what each peer announced for itself. */
+    @SuppressWarnings("unchecked")
+    private static void handleRegistryInbound(Map<String, Object> packet) {
+        Object carrier = packet.get("payload");
+        if (!(carrier instanceof Map)) carrier = packet.get("result");
+        if (!(carrier instanceof Map)) return;
+        Object peersObj = ((Map<String, Object>) carrier).get("peers");
+        if (!(peersObj instanceof List)) return;
+        int remembered = 0;
+        for (Object item : (List<?>) peersObj) {
+            if (!(item instanceof Map)) continue;
+            Map<?, ?> peer = (Map<?, ?>) item;
+            String id = str(peer.get("id"));
+            if (id.isEmpty()) id = str(peer.get("peerId"));
+            Object originsObj = peer.get("origins");
+            if (id.isEmpty() || !(originsObj instanceof List)) continue;
+            List<Origin> origins = new ArrayList<>();
+            for (Object og : (List<?>) originsObj) {
+                if (!(og instanceof Map)) continue;
+                Map<?, ?> entry = (Map<?, ?>) og;
+                origins.add(new Origin(str(entry.get("class")), str(entry.get("origin"))));
+            }
+            rememberAdvertised(id, origins);
+            remembered++;
+        }
+        Log.i(TAG, "peer-registry-merged peers=" + remembered);
     }
 
     /** GET /service/pair/hello?expectId= — require returned clientId match. */

@@ -674,6 +674,10 @@ public final class BluetoothTransfer {
                 } else if (what.startsWith("files:")) {
                     // Re-enter the native /ws inbound router via a tiny synthetic client path.
                     CwspBridgeService.routeInbound(app, packet, null);
+                } else if (what.startsWith("network:")) {
+                    // Address exchange over Bluetooth: path-capability announces
+                    // and hub-registry answers seed the P2P mesh without a hub.
+                    PathCapabilityMesh.handleInbound(packet);
                 }
             } catch (Exception e) {
                 Log.w(TAG, "inbound packet apply failed", e);

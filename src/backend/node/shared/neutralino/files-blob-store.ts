@@ -44,7 +44,7 @@ import { request as httpRequest } from "node:http";
 import type { ClientRequest, IncomingMessage } from "node:http";
 import { pipeline } from "node:stream/promises";
 import { URL } from "node:url";
-import { filterCandidatesByCapability } from "@fest-lib/cwsp-shared/v2/index.ts";
+import { filterCandidatesByCapability, orderLocalLanCandidates } from "@fest-lib/cwsp-shared/v2/index.ts";
 import { getPathCapabilityCache } from "./path-capability-mesh.ts";
 
 /**
@@ -287,6 +287,21 @@ export function detectLanIpv4(prefix = "192.168.0."): string | null {
         }
     }
     return null;
+}
+
+/**
+ * Every own IPv4 address that a peer could dial back, home subnet first.
+ * WHY: tethering (192.168.43.x), other Wi‑Fi (10.x / 172.16-31.x) and VPN
+ * interfaces must all be announced — a single "LAN host" misses them.
+ */
+export function listLanIpv4Candidates(): string[] {
+    const all: string[] = [];
+    for (const list of Object.values(networkInterfaces())) {
+        for (const n of list || []) {
+            if (n.family === "IPv4" && !n.internal) all.push(n.address);
+        }
+    }
+    return orderLocalLanCandidates(all);
 }
 
 export function lanHostFromPeerId(peerId: string): string | null {

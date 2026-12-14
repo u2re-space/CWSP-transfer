@@ -394,6 +394,80 @@ export const orderCandidatesByCapability = filterCandidatesByCapability;
 /** Default fleet peer ids for home mesh probing. */
 export const FLEET_PATH_PEER_IDS = ["L-110", "L-196", "L-208", "L-210"] as const;
 
+/** Max announced endpoints kept per peer — bounds probe/dial work on hostile input. */
+export const MAX_PEER_ENDPOINTS_PER_PEER = 8;
+
+/**
+ * An announced Control origin is untrusted input: only http(s) with a
+ * routable unicast host may become a probe/dial target. Loopback, link-local
+ * (incl. cloud metadata), CGNAT, multicast and unspecified hosts are dropped
+ * so a hostile peer cannot steer probes at the receiver's own services.
+ */
+export function isSafePeerOrigin(origin: string): boolean {
+    const raw = String(origin || "").trim();
+    if (!raw) return false;
+    let url: URL;
+    try {
+        url = new URL(raw.includes("://") ? raw : `http://${raw}`);
+    } catch {
+        return false;
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!host) return false;
+    if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
+        return false;
+    }
+    if (host === "::1" || host === "::" || host === "0.0.0.0") return false;
+    // IPv6 link-local (fe80::/10) and unique-local (fc00::/7) are not peer routes.
+    if (/^fe[89ab]/.test(host) || /^f[cd]/.test(host)) return false;
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (v4) {
+        const a = Number(v4[1]);
+        const b = Number(v4[2]);
+        if (a === 127 || a === 0) return false;
+        if (a === 169 && b === 254) return false;
+        if (a === 100 && b >= 64 && b <= 127) return false;
+        if (a >= 224) return false;
+    }
+    return true;
+}
+
+/**
+ * Order this device's own IPv4 addresses for self-announce: home 192.168.*
+ * first (fleet compat), then other RFC1918, then public. Loopback, link-local
+ * and CGNAT addresses are never announced — they are not peer-dialable.
+ */
+export function orderLocalLanCandidates(addresses: readonly string[]): string[] {
+    const seen = new Set<string>();
+    const home: string[] = [];
+    const rfc1918: string[] = [];
+    const other: string[] = [];
+    for (const raw of addresses || []) {
+        const address = String(raw || "").trim();
+        if (!address || seen.has(address)) continue;
+        if (!isSafePeerOrigin(`http://${address}:8434`)) continue;
+        seen.add(address);
+        if (address.startsWith("192.168.")) home.push(address);
+        else if (isPrivateLanHost(address)) rfc1918.push(address);
+        else other.push(address);
+    }
+    return [...home, ...rfc1918, ...other];
+}
+
+function capEndpointsPerPeer(endpoints: readonly PeerEndpoint[]): PeerEndpoint[] {
+    const counts = new Map<string, number>();
+    const out: PeerEndpoint[] = [];
+    for (const ep of endpoints) {
+        const key = normalizePeerIdKey(ep.toId);
+        const used = counts.get(key) || 0;
+        if (used >= MAX_PEER_ENDPOINTS_PER_PEER) continue;
+        counts.set(key, used + 1);
+        out.push(ep);
+    }
+    return out;
+}
+
 /** Cap Control default; Neu desk primary Control is often 29110 with 8434 alias. */
 export const PEER_CONTROL_WS_PORT_CAP = 8434;
 export const PEER_CONTROL_WS_PORT_DESK = 29110;
@@ -480,6 +554,9 @@ function parsePeerEndpoints(raw: unknown, defaultToId?: string): PeerEndpoint[] 
         const origin = String(p.origin || "").trim().replace(/\/+$/, "");
         if (!toId || !origin) continue;
         if (cls !== "lan-direct" && cls !== "wan-direct") continue;
+        // SECURITY: an announced origin is untrusted — never a probe/dial target
+        // unless it is a routable unicast http(s) origin.
+        if (!isSafePeerOrigin(origin)) continue;
         const ep: PeerEndpoint = { toId, class: cls, origin };
         if (typeof p.verified === "boolean") ep.verified = p.verified;
         const src = String(p.source || "").trim() as PeerEndpointSource;
@@ -492,7 +569,7 @@ function parsePeerEndpoints(raw: unknown, defaultToId?: string): PeerEndpoint[] 
         }
         out.push(ep);
     }
-    return out;
+    return capEndpointsPerPeer(out);
 }
 
 /** Trust rank — higher wins on merge when ts is equal. */
@@ -544,7 +621,7 @@ export function mergePeerEndpointMaps(
     };
     for (const ep of existing || []) put(ep);
     for (const ep of incoming || []) put(ep);
-    return [...map.values()];
+    return capEndpointsPerPeer([...map.values()]);
 }
 
 /** Convert cache probe hits into PeerEndpoint list (ok + origin only). */
@@ -609,8 +686,8 @@ export function orderedDialCandidates(
     const seen = new Set<string>();
     for (const ep of sorted) {
         if (!ep.verified && !includeUnverified) continue;
-        // Prefer verified first — skip unverified until verified of same class exhausted
-        // (already sorted).
+        // SECURITY: re-check at dial time — the store may hold older entries.
+        if (!isSafePeerOrigin(ep.origin)) continue;
         const wsUrl = originToWsUrl(ep.origin);
         if (!wsUrl) continue;
         const key = wsUrl.toLowerCase();
@@ -819,6 +896,7 @@ export function peerEndpointsFromRegistry(payload: PeerRegistryPayload): PeerEnd
         if (!id) continue;
         for (const og of peer.origins || []) {
             if (og.class !== "lan-direct" && og.class !== "wan-direct") continue;
+            if (!isSafePeerOrigin(og.origin)) continue;
             out.push({
                 toId: id,
                 class: og.class,
@@ -829,7 +907,7 @@ export function peerEndpointsFromRegistry(payload: PeerRegistryPayload): PeerEnd
             });
         }
     }
-    return out;
+    return capEndpointsPerPeer(out);
 }
 
 export function buildPeerRegistryAskPacket(input: {

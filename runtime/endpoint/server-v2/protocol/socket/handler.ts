@@ -9,6 +9,7 @@ import { inferWhatFromLegacyType } from "./packet.ts";
 import { handleAirpadAction, handleAirpadAsk } from "./handlers/airpad.ts";
 import { handleClipboardAction, handleClipboardAsk } from "./handlers/clipboard.ts";
 import { handleFilesAction, handleFilesAsk } from "./handlers/files.ts";
+import { handleNetworkAction, handleNetworkAsk } from "./handlers/network.ts";
 import { SELF_DATA } from "./coordinator.ts";
 
 
@@ -158,6 +159,10 @@ export const handleAct = async (what: string, payload: any, packet: Packet, self
     // WHY: files:* is relay-only — forward to destinations, never touch clipboard drivers.
     const filesResult = await handleFilesAction(what, payload, packet);
     if (filesResult !== null) return filesResult;
+    // WHY: network:pathCapability is relay-only too — record the announced
+    // origins for the peer registry, then keep forwarding.
+    const networkResult = await handleNetworkAction(what, payload, packet);
+    if (networkResult !== null) return networkResult;
     return {
         ok: false,
         handled: false,
@@ -175,6 +180,10 @@ export const handleAsk = async (what: string, payload: any, packet: Packet, self
     // WHY: files:* asks have no local capability probe in Wave 2 — forward to destinations.
     const filesResult = await handleFilesAsk(what, payload, packet);
     if (filesResult !== null) return filesResult;
+    // WHY: the hub answers network:peerRegistry itself with the origins peers
+    // announced — never with NAT source addresses.
+    const networkResult = await handleNetworkAsk(what, payload, packet);
+    if (networkResult !== null) return networkResult;
     if (what == "token") {
         return Promise.resolve(getAssociatedToken(selfId));
     }

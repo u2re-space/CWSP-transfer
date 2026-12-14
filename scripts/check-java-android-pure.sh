@@ -37,11 +37,15 @@ BATCH_MAT_TEST="$TEST_SRC/emission/FilesBatchMaterializerTest.java"
 # Resumable Accept core (no android.*): inspection / verification / sidecar.
 RESUME_PART_SRC="$ANDROID_SRC/emission/FilesResumePart.java"
 RESUME_PART_TEST="$TEST_SRC/emission/FilesResumePartTest.java"
+# Trust rule for announced peer origins + own-address ordering (no android.*).
+ORIGIN_SAFETY_SRC="$ANDROID_SRC/emission/PeerOriginSafety.java"
+ORIGIN_SAFETY_TEST="$TEST_SRC/emission/PeerOriginSafetyTest.java"
 
 for f in "$MERGE_SRC" "$MERGE_TEST" "$CLIP_EXEC" "$CLIP_IMG" "$CLIP_FILE" "$CLIP_TEST" \
          "$STAGE_LIMITS_SRC" "$STAGE_LIMITS_TEST" "$STAGE_NAMES_SRC" \
          "$BATCH_MAT_SRC" "$INGRESS_JSON_SRC" "$BATCH_MAT_TEST" \
-         "$RESUME_PART_SRC" "$RESUME_PART_TEST"; do
+         "$RESUME_PART_SRC" "$RESUME_PART_TEST" \
+         "$ORIGIN_SAFETY_SRC" "$ORIGIN_SAFETY_TEST"; do
   if [[ ! -f "$f" ]]; then
     echo "FAIL: missing $f" >&2
     exit 1
@@ -60,7 +64,8 @@ javac -Xlint:none -d "$OUT_DIR" \
   "$CLIP_IMG" "$CLIP_FILE" "$CLIP_EXEC" "$CLIP_TEST" \
   "$STAGE_LIMITS_SRC" "$STAGE_NAMES_SRC" "$STAGE_LIMITS_TEST" \
   "$BATCH_MAT_SRC" "$INGRESS_JSON_SRC" "$BATCH_MAT_TEST" \
-  "$RESUME_PART_SRC" "$RESUME_PART_TEST"
+  "$RESUME_PART_SRC" "$RESUME_PART_TEST" \
+  "$ORIGIN_SAFETY_SRC" "$ORIGIN_SAFETY_TEST"
 
 echo ">> Running core.MergeTest…"
 java -cp "$OUT_DIR" core.MergeTest
@@ -76,5 +81,8 @@ java -cp "$OUT_DIR" emission.FilesBatchMaterializerTest
 
 echo ">> Running emission.FilesResumePartTest…"
 java -cp "$OUT_DIR" emission.FilesResumePartTest
+
+echo ">> Running emission.PeerOriginSafetyTest…"
+java -cp "$OUT_DIR" emission.PeerOriginSafetyTest
 
 echo ">> Pure Java android check: OK"

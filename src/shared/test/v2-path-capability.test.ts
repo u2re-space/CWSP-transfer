@@ -26,6 +26,9 @@ import {
     peerEndpointsFromRegistry,
     peerIdFromLanHost,
     peerIdsEqual,
+    isSafePeerOrigin,
+    orderLocalLanCandidates,
+    MAX_PEER_ENDPOINTS_PER_PEER,
     type PeerEndpoint,
 } from "../src/v2/path-capability.ts";
 
@@ -223,4 +226,87 @@ test("peerRegistry parse + endpointsFromRegistry", () => {
     const eps = peerEndpointsFromRegistry(parsed!);
     assert.equal(eps[0].source, "hub");
     assert.equal(eps[0].origin, "http://192.168.0.196:8434");
+});
+
+test("isSafePeerOrigin rejects origins that are not peer-dialable", () => {
+    assert.equal(isSafePeerOrigin("http://192.168.43.1:8434"), true, "tethering gateway");
+    assert.equal(isSafePeerOrigin("http://172.20.10.1:8434"), true, "iOS hotspot");
+    assert.equal(isSafePeerOrigin("https://203.0.113.7:8434"), true, "public direct");
+    assert.equal(isSafePeerOrigin("192.168.0.196:8434"), true, "bare host:port");
+    assert.equal(isSafePeerOrigin("http://127.0.0.1:8434"), false, "loopback");
+    assert.equal(isSafePeerOrigin("http://localhost:8434"), false);
+    assert.equal(isSafePeerOrigin("http://desk.local:8434"), false);
+    assert.equal(isSafePeerOrigin("http://169.254.169.254:80"), false, "metadata");
+    assert.equal(isSafePeerOrigin("http://100.64.0.1:8434"), false, "CGNAT");
+    assert.equal(isSafePeerOrigin("http://224.0.0.1:8434"), false, "multicast");
+    assert.equal(isSafePeerOrigin("http://[::1]:8434"), false);
+    assert.equal(isSafePeerOrigin("http://[fe80::1]:8434"), false);
+    assert.equal(isSafePeerOrigin("file:///etc/passwd"), false);
+    assert.equal(isSafePeerOrigin(""), false);
+});
+
+test("orderLocalLanCandidates keeps home first and drops non-dialable addresses", () => {
+    assert.deepEqual(
+        orderLocalLanCandidates([
+            "127.0.0.1",
+            "10.8.0.2",
+            "192.168.43.10",
+            "169.254.1.1",
+            "192.168.43.10",
+            "203.0.113.7",
+        ]),
+        ["192.168.43.10", "10.8.0.2", "203.0.113.7"],
+    );
+    assert.deepEqual(orderLocalLanCandidates([]), []);
+});
+
+test("announced endpoints are sanitized and capped per peer", () => {
+    const raw = {
+        fromId: "L-210",
+        ts: Date.now(),
+        ttlMs: 60_000,
+        paths: [],
+        endpoints: [
+            { class: "lan-direct", origin: "http://192.168.43.1:8434" },
+            { class: "lan-direct", origin: "http://127.0.0.1:8434" },
+            { class: "lan-direct", origin: "http://169.254.169.254" },
+            ...Array.from({ length: MAX_PEER_ENDPOINTS_PER_PEER + 4 }, (_, i) => ({
+                class: "lan-direct",
+                origin: `http://10.0.0.${i + 1}:8434`,
+            })),
+        ],
+    };
+    const parsed = parsePathCapabilityPayload(raw);
+    assert.ok(parsed);
+    const origins = (parsed!.endpoints ?? []).map((ep) => ep.origin);
+    assert.ok(!origins.some((o) => o.includes("127.0.0.1")), "loopback must be dropped");
+    assert.ok(!origins.some((o) => o.includes("169.254")), "link-local must be dropped");
+    assert.equal(parsed!.endpoints!.length, MAX_PEER_ENDPOINTS_PER_PEER);
+});
+
+test("hub registry origins are sanitized too", () => {
+    const registry = parsePeerRegistryPayload({
+        peers: [{
+            id: "L-196",
+            origins: [
+                { class: "lan-direct", origin: "http://192.168.0.196:8434" },
+                { class: "lan-direct", origin: "http://127.0.0.1:8434" },
+            ],
+        }],
+        ts: Date.now(),
+    });
+    assert.ok(registry);
+    const eps = peerEndpointsFromRegistry(registry!);
+    assert.equal(eps.length, 1);
+    assert.equal(eps[0].origin, "http://192.168.0.196:8434");
+});
+
+test("orderedDialCandidates never dials a non-dialable stored origin", () => {
+    const endpoints: PeerEndpoint[] = [
+        { toId: "L-196", class: "lan-direct", origin: "http://127.0.0.1:8434", verified: true, source: "probe" },
+        { toId: "L-196", class: "lan-direct", origin: "http://192.168.0.196:8434", verified: true, source: "probe" },
+    ];
+    const dials = orderedDialCandidates("L-196", endpoints);
+    assert.equal(dials.length, 1);
+    assert.equal(dials[0].origin, "http://192.168.0.196:8434");
 });
