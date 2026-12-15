@@ -835,7 +835,7 @@ function main() {
         printHelp();
         process.exit(args.help ? 0 : 1);
     }
-    if (!["110", "200"].includes(args.target)) {
+    if (!["110", "200", "vds"].includes(args.target)) {
         console.error("--target must be 110 or 200");
         process.exit(1);
     }

@@ -1,0 +1,11 @@
+{
+  "port": 39911,
+  "key": "cwsp-neutralino-local",
+  "host": "127.0.0.1",
+  "serviceConfig": "/service/config",
+  "serviceClipboard": "/service/clipboard",
+  "serviceClipboardHub": "/service/clipboard-hub",
+  "serviceDispatch": "/service/dispatch",
+  "neutralinoConfig": "/neutralino/config",
+  "writtenAt": "2026-12-15T08:17:26.552Z"
+}

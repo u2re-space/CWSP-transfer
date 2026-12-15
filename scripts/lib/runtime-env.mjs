@@ -38,7 +38,13 @@ export const DEFAULTS = Object.freeze({
     pm2JavaName: process.env.CWSP_PM2_JAVA_NAME || "cwsp-reborn-java",
     javaOut: process.env.CWSP_JAVA_OUT || path.join(APP_ROOT, "build", "java-backend"),
     nodeEntryLinux: "src/backend/node/linux/index.ts",
-    nodeEntryWindows: "src/backend/node/windows/index.ts"
+    nodeEntryWindows: "src/backend/node/windows/index.ts",
+
+    host_vds: "5.42.97.204",
+    user_vds: "root",
+    dir_vdsNode: "/root/cwsp-node",
+    dir_vdsJava: "/root/cwsp-java",
+    dir_vdsNeutralino: "/root/cwsp-neutralino",
 });
 
 export function detectPlatform() {
@@ -61,8 +67,8 @@ export function javaMainForPlatform(platform = detectPlatform()) {
 
 /**
  * Resolve remote deploy directory for a runtime.
- * @param {"110"|"200"} kind
- * @param {"node"|"java"|"neutralino"|"windows"} runtime
+ * @param {"110"|"200"|"vds"} kind
+ * @param {"node"|"java"|"neutralino"|"windows"|"pwa"} runtime
  */
 export function dirForRuntime(kind, runtime) {
     const rt = runtime === "windows" ? "neutralino" : runtime;
@@ -72,14 +78,19 @@ export function dirForRuntime(kind, runtime) {
         if (rt === "pwa") return DEFAULTS.dir110Pwa;
         return DEFAULTS.dir110Node;
     }
-    if (rt === "java") return DEFAULTS.dir200Java;
-    if (rt === "neutralino") return DEFAULTS.dir200Neutralino;
-    return DEFAULTS.dir200Node;
+    if (kind === "200") {
+        if (rt === "java") return DEFAULTS.dir200Java;
+        if (rt === "neutralino") return DEFAULTS.dir200Neutralino;
+        return DEFAULTS.dir200Node;
+    }
+    if (rt === "java") return DEFAULTS.dir_vdsJava;
+    if (rt === "neutralino") return DEFAULTS.dir_vdsNeutralino;
+    return DEFAULTS.dir_vdsNode;
 }
 
 /**
- * @param {"110"|"200"} kind
- * @param {"node"|"java"|"neutralino"|"windows"} runtime
+ * @param {"110"|"200"|"vds"} kind
+ * @param {"node"|"java"|"neutralino"|"windows"|"pwa"} runtime
  */
 export function targetSpec(kind, runtime) {
     const rt = runtime === "windows" ? "neutralino" : runtime;
@@ -91,6 +102,15 @@ export function targetSpec(kind, runtime) {
             label: `L-192.168.0.110/${rt}`,
             /** Desk is Windows — rsync must use MSYS paths (/c/...), not C:/... */
             windowsRemote: true
+        };
+    }
+    if (kind === "vds") {
+        return {
+            host: DEFAULTS.host_vds,
+            user: DEFAULTS.user_vds,
+            dir: dirForRuntime("vds", rt),
+            label: `L-5.42.97.204/${rt}`,
+            windowsRemote: false
         };
     }
     return {

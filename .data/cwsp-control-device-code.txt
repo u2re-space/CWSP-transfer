@@ -1,5 +1,5 @@
-deviceCode=AVAS8T
+deviceCode=T7FFGK
 publicToken=cwsp-pub-188aae30dac731424243f3f4428a975782af
 periodMs=20000
-expiresInMs=8204
+expiresInMs=9430
 sessionTtlMs=3600000

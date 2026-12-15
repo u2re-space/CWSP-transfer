@@ -144,7 +144,11 @@ const EXCLUDED_TOP_LEVEL = new Set([
     ".git",
     ".cursor",
     "windows_use",
-    "tests"
+    "tests",
+    // WHY: `.data` is RUNTIME STATE of the build host (files blobs, releases, users),
+    // not a build artifact. It once shipped 3.4 GB of `cwsp-files-blobs` to the remote
+    // mirror. The remote keeps its own `.data` (preserveTargets) — never copy ours.
+    ".data"
 ]);
 
 const nodeModulesMode = String(process.env.PORTABLE_NODE_MODULES_MODE || PORTABLE_CONFIG.build?.nodeModulesMode || "none").toLowerCase();
@@ -171,29 +175,27 @@ const copyEntry = async (name) => {
     if (EXCLUDED_TOP_LEVEL.has(name)) return;
     const src = path.resolve(ROOT_DIR, name);
     const dst = path.resolve(BUNDLE_DIR, name);
-    if (name === "airpad") {
-        try {
-            const sourceInfo = await lstat(src);
-            if (sourceInfo.isSymbolicLink()) {
-                const resolvedAirpad = await realpath(src);
-                await cp(resolvedAirpad, dst, { recursive: true });
-                return;
-            }
-        } catch {
+    // WHY dereference: fs.cp keeps symlinks and rewrites their targets to ABSOLUTE
+    // build-host paths. `shared` and `portable.config.json` therefore reached the
+    // remote host as dangling links and server-v2 could not resolve `../../shared/v2/*`.
+    let resolved = src;
+    try {
+        if ((await lstat(src)).isSymbolicLink()) {
             try {
-                const fallbackInfo = await stat(CROSSWORD_AIRPAD_DIR);
-                if (fallbackInfo.isDirectory()) {
-                    console.warn(`[portable] airpad symlink is broken. Falling back to ${CROSSWORD_AIRPAD_DIR}`);
-                    await cp(CROSSWORD_AIRPAD_DIR, dst, { recursive: true });
-                    return;
-                }
+                resolved = await realpath(src);
             } catch {
-                console.warn("[portable] airpad source is unavailable. Skipping top-level airpad copy.");
-                return;
+                // Broken link: only the legacy `airpad` link has a known fallback.
+                if (name !== "airpad") throw new Error(`dangling symlink: ${src}`);
+                resolved = CROSSWORD_AIRPAD_DIR;
+                await stat(resolved);
+                console.warn(`[portable] airpad symlink is broken. Falling back to ${CROSSWORD_AIRPAD_DIR}`);
             }
         }
+    } catch (error) {
+        console.warn(`[portable] Skipping "${name}": ${error?.message || error}`);
+        return;
     }
-    await cp(src, dst, { recursive: true });
+    await cp(resolved, dst, { recursive: true });
 };
 
 const copyEndpointSources = async () => {
@@ -720,6 +722,18 @@ const main = async () => {
 
     console.log("[portable] Copying endpoint sources...");
     await copyEndpointSources();
+    // WHY: the bundle must carry the profile it was packed WITH. The repo's
+    // `portable.config.json` links to the desk profile, so `pack:portable:to-vds`
+    // shipped the wrong launcherEnv. The remote keeps its own copy (preserveTargets),
+    // so operator edits there survive later deploys.
+    const selectedConfigPath = process.env.PORTABLE_CONFIG_PATH
+        ? path.resolve(process.env.PORTABLE_CONFIG_PATH)
+        : path.resolve(ROOT_DIR, "portable.config.json");
+    await writeFile(
+        path.resolve(BUNDLE_DIR, "portable.config.json"),
+        await readFile(selectedConfigPath, "utf-8"),
+        "utf-8"
+    );
     await writeFile(
         path.resolve(BUNDLE_DIR, "portable-build.json"),
         JSON.stringify(

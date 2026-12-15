@@ -1,12 +1,12 @@
 {
   "ok": true,
   "packageId": "space.u2re.cwsp",
-  "versionCode": 251,
-  "versionName": "0.0.249",
+  "versionCode": 252,
+  "versionName": "0.0.250",
   "apk": "cwsp.apk",
   "apkUrl": "/releases/android/cwsp.apk",
-  "sha256": "3392041a2b591805354f366b893e79b8092981e720e1cad8acbd503880cc98f7",
+  "sha256": "e39155e3e34f7b55a456de27d9604af4f43732e7ca81a77857129790c3b98fcf",
   "signatureSha256": "288eb7c36447f0b4e15797ecd0a2a85ef800efaadaf07db13ee8a38f782fbad3",
-  "size": 12256629,
-  "builtAt": "2026-12-14T15:17:08.989Z"
+  "size": 12257145,
+  "builtAt": "2026-12-14T18:08:05.611Z"
 }
