@@ -159,7 +159,30 @@ export async function pullCacheRewrittenOfferBlobs(input: {
             failed += 1;
             continue;
         }
-        if (!isPrivateOrLanHost(host)) continue;
+        if (!isPrivateOrLanHost(host)) {
+            // WHY: a sender on WAN/LTE publishes its Control on a PUBLIC address. The
+            // old rule skipped the pull for those, forwarded the offer with links to
+            // this gateway — and the receiver got 404 because the bytes were never
+            // here. Pull from public senders too, under the same size cap.
+            const publicCap = Number(process.env.CWS_FILES_GATEWAY_PULL_PUBLIC_MAX_BYTES || "")
+                || (32 * 1024 * 1024);
+            const declaredPublic = Number(src?.asset?.size || dst?.asset?.size || 0);
+            if (declaredPublic > publicCap) {
+                console.log(
+                    JSON.stringify({
+                        channel: "cwsp-files-gateway",
+                        event: "pull-cache-skip-large",
+                        transferId: original.transferId,
+                        batchId: src.batchId,
+                        size: declaredPublic,
+                        max: publicCap,
+                        srcHost: host,
+                        scope: "public"
+                    })
+                );
+                continue;
+            }
+        }
         // Already public gateway URL on source — Cap/Neu mirrored; skip pull.
         if (/\/files\/blob\//i.test(srcUrl)) continue;
 

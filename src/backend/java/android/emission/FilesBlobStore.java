@@ -696,8 +696,11 @@ public final class FilesBlobStore {
      * WHY: LTE must still PUT to WAN; home Wi‑Fi must not hairpin via public IP.
      */
     public static boolean isLanGatewayLikelyReachable(Context context) {
-        if (deviceHasHomeLanAddress()) return true;
-        return probeTcp(LAN_GATEWAY_HOST, 8434, 400);
+        // WHY: deciding by interface address alone was wrong on phones that carry a
+        // 192.168.0.x address from a hotspot/VPN while sitting on LTE — the mirror then
+        // put the LAN base first, timed out 3×3 s and never tried the public base.
+        // Only a real TCP answer from the gateway counts.
+        return probeTcp(LAN_GATEWAY_HOST, 8434, 700);
     }
 
     /** True when any NIC is on {@code 192.168.0.*} (fleet home LAN). */

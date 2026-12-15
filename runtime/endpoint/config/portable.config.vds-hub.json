@@ -18,6 +18,7 @@
         "preserveTargets": [
             "node_modules",
             ".data",
+            ".secrets",
             ".endpoint.config.json",
             ".config.endpoint.json"
         ]
@@ -33,6 +34,7 @@
         "preserveTargets": [
             "node_modules",
             ".data",
+            ".secrets",
             ".endpoint.config.json",
             ".config.endpoint.json"
         ]

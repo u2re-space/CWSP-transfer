@@ -2120,9 +2120,13 @@ public final class FilesOutboundOffer {
         }
         String lan = preferLanGatewayBlobUrl(app, put.url);
         String wan = preferWanGatewayBlobUrl(app, put.url);
+        // WHY: the store the bytes were actually PUT to comes FIRST. When the mirror
+        // landed on a second gateway (VDS) while `lan` still points at the main one,
+        // the receiver probed the empty store first and burned its connect budget
+        // before reaching the URL that really had the bytes.
+        ordered.add(put.url);
         if (lan != null && !lan.isEmpty()) ordered.add(lan);
         if (wan != null && !wan.isEmpty()) ordered.add(wan);
-        ordered.add(put.url);
         // WHY: Cap↔Cap Accept must be able to probe both the real NIC IP and the
         // fleet alias (L-196→.196) — DHCP drift / short clientId mismatch.
         String fleetHost = lanHostFromClientId(Configure.readClientId(app));

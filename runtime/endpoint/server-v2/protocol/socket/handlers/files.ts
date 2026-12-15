@@ -211,11 +211,40 @@ const maybeRewriteOffer = async (payload: unknown): Promise<FilesOfferPayload | 
                 error: err instanceof Error ? err.message : String(err)
             })
         );
+        return { pulled: 0, failed: 0 };
     });
-    if (maxBatch > 0 && maxBatch <= pullMax) {
-        await pullJob;
-    } else {
-        void pullJob;
+    const outcome = maxBatch > 0 && maxBatch <= pullMax ? await pullJob : { pulled: 0, failed: 0 };
+    // WHY: links to this gateway are a promise that the bytes are HERE. When the pull
+    // was attempted and nothing landed (sender unreachable) keep the sender's own
+    // URLs — a direct Accept may still work, while a gateway URL is a guaranteed 404.
+    // A pull that was skipped (already mirrored / over the cap / nothing to pull) is
+    // not a failure: the bytes are either here by other means or intentionally not.
+    if (outcome.pulled === 0 && outcome.failed > 0) {
+        const store = getSharedFilesBlobStore();
+        let cachedBatches = 0;
+        for (const batch of offer.batches || []) {
+            const batchId = String(batch?.batchId || "");
+            if (batchId && typeof store.has === "function") {
+                try {
+                    if (await store.has(offer.transferId, batchId)) cachedBatches += 1;
+                } catch {
+                    /* count as not cached */
+                }
+            }
+        }
+        if (cachedBatches === 0) {
+            console.log(
+                JSON.stringify({
+                    channel: "cwsp-files-gateway",
+                    event: "pull-cache-none",
+                    transferId: offer.transferId,
+                    batches: (offer.batches || []).length,
+                    failedPulls: outcome.failed,
+                    decision: "forward-original-urls"
+                })
+            );
+            return null;
+        }
     }
     return rewritten;
 };

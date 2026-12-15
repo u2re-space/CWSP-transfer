@@ -91,6 +91,9 @@ function renderUnit({ dir, nodeBin }) {
         // `--config` / `--data` beside itself. Default KillMode=control-group stops the
         // tsx child together with the launcher.
         `ExecStart=${nodeBin} ${dir}/launcher.mjs`,
+        // Host secrets (files blob store secret shared with the other gateways) live in
+        // a root-only file so they never travel through the repo or the bundle.
+        `EnvironmentFile=-${dir}/.secrets/service.env`,
         "Restart=always",
         "RestartSec=3",
         "",
