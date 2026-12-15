@@ -16,6 +16,22 @@
 
 import type { PromptAction, PromptState } from "./prompt-ui";
 
+/**
+ * Best-effort second apply path: write the accepted text through the browser
+ * Clipboard API. WHY: the Node backend cannot write the desktop clipboard when it
+ * runs outside the interactive session; the page (focused, user gesture) can.
+ */
+async function applyTextWithClipboardApi(response: Response): Promise<void> {
+    try {
+        const data = (await response.clone().json()) as { text?: unknown };
+        const text = typeof data?.text === "string" ? data.text : "";
+        if (!text) return;
+        await globalThis.navigator?.clipboard?.writeText?.(text);
+    } catch {
+        /* best-effort: the backend apply is the primary path */
+    }
+}
+
 export type ControlAuth = { port: number; key: string };
 
 /** WHY: Cursor.exe steals :19875/:19876 on the desk → ERR_EMPTY_RESPONSE. */
@@ -162,11 +178,17 @@ export function createPromptTransport(): PromptTransport {
             };
         },
         async postAction(action) {
-            await request({
+            const response = await request({
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ action })
             });
+            // WHY: apply the text through the Clipboard API as well. The backend cannot
+            // write the desktop clipboard when it runs outside the interactive session;
+            // the Accept click's transient activation still covers this loopback fetch.
+            if (action === "accept") {
+                await applyTextWithClipboardApi(response);
+            }
         },
         async openExternal(url) {
             const open = neu()?.os?.open;

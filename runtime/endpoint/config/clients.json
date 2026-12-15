@@ -662,7 +662,8 @@
     "L-wan-client": {
         "origins": [
             "u2re.space",
-            "www.u2re.space"
+            "www.u2re.space",
+            "5.42.97.204"
         ],
         "tokens": [
             "inline:VDS-client",
@@ -683,7 +684,7 @@
         },
         "flags": {
             "mobile": true,
-            "gateway": false,
+            "gateway": true,
             "direct": false
         },
         "forward": [

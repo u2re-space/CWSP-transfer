@@ -195,7 +195,9 @@ const copyEntry = async (name) => {
         console.warn(`[portable] Skipping "${name}": ${error?.message || error}`);
         return;
     }
-    await cp(resolved, dst, { recursive: true });
+    // `dereference`: nested symlinks (server-v2/config → server-v2/protocol/config, …)
+    // must be materialized too, otherwise the remote keeps build-host paths.
+    await cp(resolved, dst, { recursive: true, dereference: true });
 };
 
 const copyEndpointSources = async () => {
@@ -531,6 +533,29 @@ Remove-Item -Recurse -Force -LiteralPath $stageUploadTarget;`;
     }
 };
 
+/**
+ * Mirror the bundle straight into the remote folder with rsync.
+ *
+ * WHY: the scp path first uploads a NESTED copy (`<dest>/endpoint-portable/`) and then
+ * merges it with a python snippet — twice the data on the host and a full re-upload on
+ * every pack. rsync writes in place and sends only files whose content changed.
+ * Preserved targets are excluded so `--delete` never touches them.
+ * @returns {boolean} true when rsync was available and succeeded
+ */
+const copyRemoteWithRsync = (remoteTarget, remoteDestinationPosix) => {
+    if (spawnSync("rsync", ["--version"], { stdio: "ignore" }).status !== 0) return false;
+    const args = ["-az", "--delete", "--checksum"];
+    for (const target of PORTABLE_PRESERVE_TARGETS) {
+        args.push("--exclude", target, "--exclude", `${target}/**`);
+    }
+    args.push(`${BUNDLE_DIR}/`, `${remoteTarget}:${remoteDestinationPosix}/`);
+    console.log(`[portable] Remote mirroring bundle to ${remoteTarget}:${remoteDestinationPosix} via rsync ...`);
+    const result = spawnSync("rsync", args, { stdio: "inherit" });
+    if (result.status === 0) return true;
+    console.warn(`[portable] rsync failed (status ${result.status}) — falling back to SCP.`);
+    return false;
+};
+
 const copyRemote = async () => {
     if (!PORTABLE_REMOTE_HOSTS.length) {
         console.log("[portable] Remote mirror skipped: PORTABLE_REMOTE_HOST is not set.");
@@ -564,6 +589,10 @@ const copyRemote = async () => {
         try {
             console.log(`[portable] Ensure remote folder exists: ${remoteTarget}:${remoteDestinationPosix}`);
             runRemoteCommand(remoteTarget, `mkdir -p "${remoteDestinationPosix}"`);
+            if (copyRemoteWithRsync(remoteTarget, remoteDestinationPosix)) {
+                console.log(`[portable] Remote bundle mirror complete: ${remoteTarget}:${remoteDestination}`);
+                return true;
+            }
             console.log(`[portable] Remote mirroring bundle to ${remoteTarget}:${remoteDestination} via SCP ...`);
             runOrThrow("scp", [
                 ...scpPortArgs,

@@ -15,24 +15,44 @@
         "nodeModulesMode": "none",
         "includeNodeModules": false,
         "archiveRetentionCount": 1,
-        "preserveTargets": ["node_modules", ".data", ".endpoint.config.json", ".config.endpoint.json", "portable.config.json"]
+        "preserveTargets": [
+            "node_modules",
+            ".data",
+            ".endpoint.config.json",
+            ".config.endpoint.json"
+        ]
     },
     "remote": {
         "host": "5.42.97.204",
-        "hosts": ["5.42.97.204"],
+        "hosts": [
+            "5.42.97.204"
+        ],
         "user": "root",
         "port": 22,
         "path": "/root/endpoint-portable",
-        "preserveTargets": ["node_modules", ".data", ".endpoint.config.json", ".config.endpoint.json", "portable.config.json"]
+        "preserveTargets": [
+            "node_modules",
+            ".data",
+            ".endpoint.config.json",
+            ".config.endpoint.json"
+        ]
     },
     "launcherEnv": {
+        "CWS_TUNNEL_DEBUG": true,
         "CWS_PORTABLE_CONFIG_PATH": "./portable.config.json",
         "CWS_PORTABLE_DATA_PATH": "./.data",
-        "CWS_ASSOCIATED_ID": "L-vds",
-        "CWS_BRIDGE_USER_ID": "L-vds",
-        "CWS_BRIDGE_DEVICE_ID": "L-vds",
+        "CWS_ASSOCIATED_ID": "L-wan-client",
+        "CWS_BRIDGE_USER_ID": "L-wan-client",
+        "CWS_BRIDGE_DEVICE_ID": "L-wan-client",
         "CWS_BRIDGE_ENABLED": false,
-        "CWS_ROLES": ["responser-initiated", "requestor-initiated", "responser-initiator", "requestor-initiator", "exchanger-initiator", "exchanger-initiated"],
+        "CWS_ROLES": [
+            "responser-initiated",
+            "requestor-initiated",
+            "responser-initiator",
+            "requestor-initiator",
+            "exchanger-initiator",
+            "exchanger-initiated"
+        ],
         "CWS_CLIPBOARD_RELAY_ONLY": "true",
         "CWS_AIRPAD_NATIVE_ACTIONS": "false",
         "CWS_AIRPAD_ROBOTJS_ENABLED": "false",
@@ -40,6 +60,20 @@
         "CWS_HTTPS_KEY": "fs:./https/local/multi.key",
         "CWS_HTTPS_CERT": "fs:./https/local/multi.crt",
         "CWS_HTTPS_CA": "fs:./https/local/rootCA.crt",
-        "CWS_LISTEN_HOST": "127.0.0.1"
+        "CWS_LISTEN_HOST": "0.0.0.0",
+        "CWS_ASSOCIATED_TOKEN": "inline:VDS-client",
+        "CWS_BRIDGE_USER_KEY": "inline:VDS-client",
+        "CWS_BRIDGE_MODE": "active",
+        "CWS_BRIDGE_CONNECTION_TYPE": "exchanger-initiator",
+        "CWS_BRIDGE_ENDPOINT_URL": "https://45.147.121.152:8434/",
+        "CWS_BRIDGE_ENDPOINTS": [
+            "https://45.147.121.152:8434/"
+        ],
+        "CWS_BRIDGE_RECONNECT_MS": 3000,
+        "CWS_BRIDGE_REJECT_UNAUTHORIZED": "false",
+        "CWS_FILES_PUBLIC_BASE_URL": "https://5.42.97.204:8434",
+        "CWS_HUB_LINKS": [
+            "L-200"
+        ]
     }
 }

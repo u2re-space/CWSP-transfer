@@ -819,6 +819,21 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
     let ws: WsLike | null = null;
     let hubUrl = "";
     let activeHubUrl = "";
+    /**
+     * Mirror links to the OTHER hub candidates (multi-hub).
+     * WHY: with a single active hub a node that had failed over to another gateway
+     * became unreachable for everyone still on the first one — intents, asks and
+     * files:offer never arrived. Every outbound packet is now sent once per link;
+     * inbound frames that carry an identity (uuid / wireHash) are applied once in
+     * handleInbound, so gateways linked to each other never double-apply anything.
+     */
+    const hubMirrors = new Map<string, { ws: WsLike; base: string }>();
+    const mirrorOpening = new Set<string>();
+    const mirrorTimers = new Set<ReturnType<typeof setTimeout>>();
+    const mirrorContextRef: { current: { insecure: boolean; query: Record<string, string> } | null } = { current: null };
+    const seenInbound = new Map<string, number>();
+    const INBOUND_DEDUPE_MS = 10_000;
+    const MIRROR_RECONNECT_MS = 4_000;
     let lastGoodHubCandidate = "";
     let hubCandidateIndex = -1;
     let hubFailoverCount = 0;
@@ -1707,14 +1722,169 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
         }
     };
 
-    const sendPacket = (packet: unknown): boolean => {
-        if (!ws || ws.readyState !== OPEN) return false;
+    /**
+     * Broadcast frames (`*` / no destinations) go through the active link ONLY.
+     * WHY: every hub fans a broadcast out to all of its sockets, so sending it on
+     * N links made each hub deliver it N times (clipboard:update ×3 to every client
+     * observed). Gateways relay broadcasts to each other by themselves; directed
+     * frames — the intents, asks and offers — still go out on every link.
+     */
+    const isBroadcastBody = (body: string): boolean => {
         try {
-            ws.send(typeof packet === "string" ? packet : JSON.stringify(packet));
-            return true;
-        } catch (error) {
-            lastError = error instanceof Error ? error.message : String(error);
+            const rec = JSON.parse(body) as Record<string, unknown>;
+            const targets = Array.isArray(rec.destinations)
+                ? rec.destinations
+                : Array.isArray(rec.nodes)
+                  ? rec.nodes
+                  : [];
+            return targets.length === 0 || targets.some((target) => /^(|\*|broadcast|all)$/i.test(String(target ?? "").trim()));
+        } catch {
             return false;
+        }
+    };
+
+    const sendPacket = (packet: unknown): boolean => {
+        const body = typeof packet === "string" ? packet : JSON.stringify(packet);
+        let sent = false;
+        if (ws && ws.readyState === OPEN) {
+            try {
+                ws.send(body);
+                sent = true;
+            } catch (error) {
+                lastError = error instanceof Error ? error.message : String(error);
+            }
+        }
+        // Multi-hub: directed frames once per mirror link; receivers dedupe by uuid.
+        const viaMirrors = hubMirrors.size > 0 && !(sent && isBroadcastBody(body));
+        if (viaMirrors) {
+            for (const mirror of hubMirrors.values()) {
+                if (mirror.ws.readyState !== OPEN) continue;
+                try {
+                    mirror.ws.send(body);
+                    sent = true;
+                } catch {
+                    /* the mirror's close handler re-opens it */
+                }
+            }
+        }
+        return sent;
+    };
+
+    const closeMirror = (base: string): void => {
+        const mirror = hubMirrors.get(base);
+        if (!mirror) return;
+        hubMirrors.delete(base);
+        try {
+            mirror.ws.removeAllListeners?.();
+        } catch {
+            /* ignore */
+        }
+        try {
+            mirror.ws.close();
+        } catch {
+            /* ignore */
+        }
+    };
+
+    const closeMirrors = (): void => {
+        for (const timer of mirrorTimers) clearTimeout(timer);
+        mirrorTimers.clear();
+        mirrorOpening.clear();
+        for (const base of [...hubMirrors.keys()]) closeMirror(base);
+    };
+
+    const scheduleMirrorReopen = (base: string): void => {
+        if (!running || !mirrorContextRef.current) return;
+        const timer = setTimeout(() => {
+            mirrorTimers.delete(timer);
+            void openMirror(base);
+        }, MIRROR_RECONNECT_MS);
+        timer.unref?.();
+        mirrorTimers.add(timer);
+    };
+
+    const openMirror = async (base: string): Promise<void> => {
+        const context = mirrorContextRef.current;
+        if (!running || !context || hubMirrors.has(base) || mirrorOpening.has(base)) return;
+        mirrorOpening.add(base);
+        const url = withQuery(base, context.query);
+        let sock: WsLike | null = null;
+        try {
+            sock = options.openWebSocket
+                ? await options.openWebSocket(url, context.insecure)
+                : await openNodeWebSocket(url, context.insecure);
+        } catch {
+            sock = null;
+        }
+        mirrorOpening.delete(base);
+        if (!sock) {
+            scheduleMirrorReopen(base);
+            return;
+        }
+        const mirrorSocket = sock;
+        const ok = await new Promise<boolean>((resolve) => {
+            let settled = false;
+            const finish = (value: boolean) => {
+                if (settled) return;
+                settled = true;
+                resolve(value);
+            };
+            const timer = setTimeout(() => finish(false), 8000);
+            onWs(mirrorSocket, "open", () => {
+                clearTimeout(timer);
+                finish(true);
+            });
+            onWs(mirrorSocket, "error", () => {
+                clearTimeout(timer);
+                finish(false);
+            });
+            onWs(mirrorSocket, "close", () => {
+                clearTimeout(timer);
+                finish(false);
+            });
+        });
+        if (!ok || mirrorSocket.readyState !== OPEN) {
+            try {
+                mirrorSocket.close();
+            } catch {
+                /* ignore */
+            }
+            scheduleMirrorReopen(base);
+            return;
+        }
+        hubMirrors.set(base, { ws: mirrorSocket, base });
+        onWs(mirrorSocket, "message", (data: unknown) => {
+            const payload =
+                data && typeof data === "object" && "data" in (data as object)
+                    ? (data as { data: unknown }).data
+                    : data;
+            void handleInbound(payload);
+        });
+        onWs(mirrorSocket, "close", () => {
+            if (hubMirrors.get(base)?.ws === mirrorSocket) hubMirrors.delete(base);
+            scheduleMirrorReopen(base);
+        });
+        console.log(
+            JSON.stringify({
+                channel: "cwsp-clipboard-hub",
+                event: "mirror-connected",
+                localId,
+                hubUrl: hubBase(base),
+                mirrors: hubMirrors.size
+            })
+        );
+    };
+
+    /** Open links to every candidate that is not the active hub; drop stale ones. */
+    const reconcileMirrors = (candidates: string[]): void => {
+        const wanted = new Set(
+            candidates.map((candidate) => hubBase(candidate)).filter((base) => base && base !== activeHubUrl)
+        );
+        for (const base of [...hubMirrors.keys()]) {
+            if (!wanted.has(base)) closeMirror(base);
+        }
+        for (const base of wanted) {
+            void openMirror(base);
         }
     };
 
@@ -1992,6 +2162,29 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
                 what = "files:offer";
                 rec.what = "files:offer";
                 if (!rec.type) rec.type = "files:offer";
+            }
+        }
+        // Multi-hub dedupe: one frame can arrive on several links (mirrors + gateways
+        // linked to each other). Frames that carry an identity are applied once per
+        // window; bulk file chunks keep their own (transfer, batch, index) identity.
+        const inboundIdentity =
+            typeof rec.uuid === "string" && rec.uuid
+                ? `u:${rec.uuid}`
+                : typeof rec.wireHash === "string" && rec.wireHash
+                  ? `h:${rec.wireHash}`
+                  : "";
+        if (inboundIdentity && !/^files:(chunk|chunk-ack)\b/.test(what)) {
+            const now = Date.now();
+            const seenAt = seenInbound.get(inboundIdentity);
+            if (seenAt !== undefined && now - seenAt <= INBOUND_DEDUPE_MS) {
+                return;
+            }
+            for (const [key, ts] of seenInbound) {
+                if (now - ts > INBOUND_DEDUPE_MS) seenInbound.delete(key);
+            }
+            seenInbound.set(inboundIdentity, now);
+            if (seenInbound.size > 2000) {
+                seenInbound.delete(seenInbound.keys().next().value as string);
             }
         }
         // WHY: files:* share this /ws socket with clipboard. Divert before the
@@ -2887,20 +3080,22 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
             const authToken = accessToken || clientToken;
             const startIndex = hubCandidateStartIndex(candidates);
             lastHubCandidates = candidates;
+            // INVARIANT: gateway verify() reads userKey|token|accessToken — not clientToken alone.
+            const hubQuery = {
+                clientId: localId,
+                userId: localId,
+                peerId: localId,
+                clientToken: clientToken || authToken,
+                accessToken: authToken,
+                token: authToken,
+                userKey: authToken,
+                cwsp_via: "neutralino-node-clipboard",
+                cwsp_local_endpoint: localId
+            };
             for (let offset = 0; offset < candidates.length; offset += 1) {
                 const candidateIndex = (startIndex + offset) % candidates.length;
                 const base = candidates[candidateIndex];
-                const url = withQuery(base, {
-                    clientId: localId,
-                    userId: localId,
-                    peerId: localId,
-                    clientToken: clientToken || authToken,
-                    accessToken: authToken,
-                    token: authToken,
-                    userKey: authToken,
-                    cwsp_via: "neutralino-node-clipboard",
-                    cwsp_local_endpoint: localId
-                });
+                const url = withQuery(base, hubQuery);
                 try {
                     const sock = options.openWebSocket
                         ? await options.openWebSocket(url, insecure)
@@ -2994,6 +3189,9 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
                         : data;
                 void handleInbound(payload);
             });
+            // Multi-hub: links to the remaining candidates (see hubMirrors).
+            mirrorContextRef.current = { insecure, query: hubQuery };
+            reconcileMirrors(candidates);
             // Best effort: receive the hub's connected peer identities/origins.
             // The mesh persists only compact origin metadata; no tokens are carried.
             try {
@@ -3139,6 +3337,8 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
             clearPromptTimer();
             promptHold = null;
             closeSocket();
+            closeMirrors();
+            mirrorContextRef.current = null;
             for (const id of [...peerSockets.keys()]) closePeerSocket(id);
         },
         reload() {
@@ -3146,6 +3346,8 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
             clearReconnect();
             stopPoll();
             closeSocket();
+            closeMirrors();
+            mirrorContextRef.current = null;
             reconnectAttempt = 0;
             if (!running) {
                 running = true;

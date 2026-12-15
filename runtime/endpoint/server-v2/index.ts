@@ -14,6 +14,7 @@ import { createClipboardAccess } from "./inputs/access/clipboard.ts";
 import { createSocketProtocolHandler } from "./protocol/socket/handler.ts";
 import { resolveServerV2WireIdentity } from "./protocol/socket/client-contract.ts";
 import { ServerV2SocketRuntime } from "./protocol/socket/runtime.ts";
+import { hubLinkOrigins, parseHubLinkTargets, startHubLinks, type HubLinkHub } from "./protocol/socket/hub-link.ts";
 import { loadHttpsOptions } from "./utils/certificate.ts";
 import { listenHttpsWithHttpUpgrade } from "./protocol/http/https-upgrade.ts";
 
@@ -153,6 +154,22 @@ export const createServerV2Runtime = async (options: ServerV2StartOptions = {}) 
         // createWsServer registers the upgrade handler for pathname === "/ws".
         const nativeWsHub = createWsServer(app);
         (app as any).wsHub = nativeWsHub;
+        // Hub-to-hub over native /ws. Neighbouring gateways are listed in CWS_HUB_LINKS;
+        // their addresses come from the registry (config.endpointIDs). One /ws client
+        // link per gateway — the same path phones use — keeps both peer registries
+        // merged and lets nodes behind different gateways reach each other.
+        const endpointIds = ((engine.config as Record<string, unknown>)?.endpointIDs || {}) as Record<string, any>;
+        const hubListenPort = Number(engine.profile.httpsPort || 8434) || 8434;
+        const hubLinks = startHubLinks({
+            hub: nativeWsHub as unknown as HubLinkHub,
+            selfId: String(process.env.CWS_ASSOCIATED_ID || ""),
+            token: String(process.env.CWS_ASSOCIATED_TOKEN || ""),
+            targets: parseHubLinkTargets(process.env.CWS_HUB_LINKS).map((id) => ({
+                id,
+                origins: hubLinkOrigins(endpointIds[id] || endpointIds[id.toLowerCase()], hubListenPort)
+            }))
+        });
+        (app as any).hubLinks = hubLinks;
         // WHY: phones dial native /ws; when target is this desk (or unknown→self),
         // apply clipboard:update locally — including image DataAsset (not text-only).
         (nativeWsHub as any).onUnknownTarget = (_userId: string, _deviceId: string, frame: any) => {

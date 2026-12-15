@@ -226,7 +226,16 @@ function stagePwa(stageRoot, platform) {
             "rem the alias fail with EADDRINUSE (logged as alias-skip, app keeps working).",
             "rem Set CWSP_CONTROL_ALIAS_PORT=0 to drop the alias entirely.",
             "if not defined CWSP_CONTROL_ALIAS_PORT set CWSP_CONTROL_ALIAS_PORT=8434",
-            'node "%~dp0backend\\node\\run-backend.mjs"',
+            "rem WHY psmux: the backend owns the named session \"transfer\", so a restart is",
+            "rem kill-session + new-session instead of hunting orphan node processes.",
+            "rem Falls back to a plain foreground node where psmux is not installed.",
+            "where psmux >nul 2>nul",
+            "if errorlevel 1 goto plain_node",
+            "psmux kill-session -t transfer",
+            "psmux new-session -d -s transfer -- node \"%~dp0backend\\node\\run-backend.mjs\"",
+            "exit /b 0",
+            ":plain_node",
+            "node \"%~dp0backend\\node\\run-backend.mjs\"",
             ""
         ].join("\r\n")
     );

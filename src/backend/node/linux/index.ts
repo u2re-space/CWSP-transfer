@@ -776,10 +776,16 @@ export async function main(): Promise<void> {
             return state ? { ...state, hostRunning: promptHost.running } : null;
         };
         // WHY: `take` Accepts inbound ask and returns full text for CRX Paste bypass.
-        hubPromptAction = (action) =>
-            action === "take"
-                ? clipboardHub.takeInboundAskForPaste()
-                : clipboardHub.resolvePrompt(action);
+        hubPromptAction = async (action) => {
+            // WHY: `accept` also returns the full held text so a PWA frontend can apply it
+            // through the Clipboard API — the backend cannot reach the desktop clipboard
+            // when it runs outside the interactive session. No ask-hold → plain accept.
+            if (action === "take" || action === "accept") {
+                const taken = await clipboardHub.takeInboundAskForPaste();
+                if (taken.applied || action === "take") return taken;
+            }
+            return clipboardHub.resolvePrompt(action);
+        };
         hubShareRetained = (input) => clipboardHub.shareRetained(input);
         if (shouldStartClipboardHub(packageRoot)) {
             clipboardHub.start();

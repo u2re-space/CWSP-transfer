@@ -423,6 +423,17 @@ export type WsHub = {
     getConnectedPeerProfiles: (userId?: string) => Array<{ id: string; label: string }>;
     close: () => Promise<void>;
     onUnknownTarget?: (userId: string, deviceId: string, frame: any) => boolean;
+    /**
+     * Hub-to-hub over native /ws (server-v2/protocol/socket/hub-link.ts): hand a frame
+     * this hub cannot serve locally to neighbouring gateways. Returns how many took it.
+     */
+    relayToGateways?: (frame: Record<string, unknown>, targets: string[], sourceUserId: string) => number;
+    /** Process a frame that arrived from a neighbouring gateway (fanned out locally, never re-relayed). */
+    ingestRelayedFrame?: (frame: Record<string, unknown>, meta: { gatewayId: string; send: (frame: Record<string, unknown>) => void }) => void;
+    /** Register an outbound link to a neighbouring gateway (used by relayToGateways). */
+    registerHubLink?: (gatewayId: string, send: (frame: Record<string, unknown>) => void | null) => void;
+    /** Peers served by neighbouring gateways, learned from relayed frames (merged into network:peerRegistry). */
+    listRemotePeers?: () => Array<{ id: string; viaGateway: string; ts: number }>;
     getConnectionRegistry?: (userId?: string) => Array<{
         id: string;
         userId: string;
@@ -1221,6 +1232,24 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
             let parsed: any;
             parsed = safeJsonParse<Record<string, any>>(data.toString());
             if (!parsed) return;
+            // WHY: a neighbouring gateway connected to us as a /ws client sends relayed
+            // traffic, not leaf traffic. It is fanned out to local clients and never
+            // treated as coming from the gateway itself (see hub-link.ts).
+            if (isGatewayClient(info)) {
+                const frameType = String(parsed?.type || parsed?.what || "").toLowerCase();
+                if (frameType === "welcome" || frameType === "ping" || frameType === "pong") return;
+                ingestRelayedFrame(parsed as Record<string, unknown>, {
+                    gatewayId: info.userIdKey || info.peerId || info.userId || "",
+                    send: (reply) => {
+                        try {
+                            ws.send(JSON.stringify(reply));
+                        } catch {
+                            /* link gone */
+                        }
+                    }
+                });
+                return;
+            }
             if (handleTcpPassthroughFrame(ws, parsed as TcpPassthroughFrame, userId, info)) {
                 return;
             }
@@ -1305,12 +1334,16 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
                     : [];
                 const wantsAll = requested.length === 0 || requested.includes("*");
                 const profiles = getConnectedPeerProfiles();
+                const remotePeers = listRemotePeers();
                 const profileById = new Map(
                     profiles.map((profile) => [normalizeSocketPeer(profile.peerId || profile.id), profile]),
                 );
                 const ids = new Set<string>([
                     ...getConnectedDevices(),
                     ...profiles.map((profile) => profile.peerId || profile.id),
+                    // WHY: nodes behind a neighbouring gateway are not connected here;
+                    // they are only known from the packets that gateway relays.
+                    ...remotePeers.map((entry) => entry.id),
                 ]);
                 const now = Date.now();
                 const peers = Array.from(ids)
@@ -1321,6 +1354,7 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
                         origins: peerRegistryOriginsFor(id),
                         label: profileById.get(id)?.label || id,
                         viaHub: true,
+                        viaGateway: remotePeers.find((entry) => normalizeSocketPeer(entry.id) === id)?.viaGateway,
                         ts: now,
                     }));
                 const replyTarget = String(info.peerId || info.deviceId || info.userId || info.id).trim();
@@ -1539,6 +1573,11 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
                         api.onUnknownTarget(info.userIdKey, missed, frame);
                     }
                 }
+                // WHY: a peer served by a NEIGHBOURING gateway is a MISS here. Hand the
+                // frame to that gateway instead of dropping it (hub-to-hub relay).
+                if (missedHints.length > 0 && api.relayToGateways) {
+                    api.relayToGateways(frame as Record<string, unknown>, missedHints, info.userIdKey);
+                }
                 if (targetMatches.length === 0) {
                     let handled = false;
                     if (targetIsSelf) {
@@ -1554,6 +1593,8 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
                 multicast(info.userIdKey, { type, payload: forwardPayload, from: frameFrom, via: "ws" }, normalizeSocketUser(frame.namespace || info.namespace), info.id);
                 // INVARIANT: wildcard fan-out still applies on the receiving endpoint host.
                 applyLocalClipboardIfNeeded();
+                // WHY: let neighbouring gateways fan the broadcast out to their leaves.
+                api.relayToGateways?.(frame as Record<string, unknown>, ["*"], info.userIdKey);
                 if (isWebSocketTunnelDebug()) {
                     console.log(
                         formatWsFrameLog("BROADCAST", req, info, { ...frame, from: frameFrom, to: "broadcast" }, clients, "broadcast", undefined, info, true)
@@ -1611,6 +1652,199 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
 
     const broadcast = (userId: string, payload: any) => {
         multicast(userId, payload, undefined);
+    };
+
+    //
+    // ---- hub-to-hub relay over native /ws (server-v2/protocol/socket/hub-link.ts) ----
+    //
+    const RELAY_VIA_KEY = "relayVia";
+    /** Outbound links to neighbouring gateways, keyed by normalised registry id. */
+    const hubLinks = new Map<string, (frame: Record<string, unknown>) => void | null>();
+    /** Leaf peers served by neighbouring gateways: only known through relayed frames. */
+    const remotePeers = new Map<string, { viaGateway: string; ts: number }>();
+    const REMOTE_PEER_TTL_MS = 5 * 60 * 1000;
+    const SELF_ID = String(
+        process.env.CWS_ASSOCIATED_ID
+        || (config as any)?.bridge?.userId
+        || (config as any)?.bridge?.clientId
+        || "gateway"
+    ).trim();
+    const peerKey = (value: unknown): string => normalizeSocketPeer(String(value || ""));
+    const gatewayIds = new Set<string>(
+        Object.entries(((config as any)?.endpointIDs || {}) as Record<string, any>)
+            .filter(([, policy]) => policy?.flags?.gateway === true)
+            .map(([id]) => peerKey(id))
+    );
+    const isGatewayClient = (entry: ClientInfo): boolean =>
+        !entry.reverse && gatewayIds.has(peerKey(entry.userIdKey || entry.peerId || entry.userId));
+    const isBulkFilesFrame = (frame: Record<string, unknown>): boolean =>
+        /^files:(chunk|chunk-ack|progress|done)/i.test(String(frame.type || frame.what || ""));
+    const relayViaOf = (frame: Record<string, unknown>): string[] =>
+        (Array.isArray(frame[RELAY_VIA_KEY]) ? frame[RELAY_VIA_KEY] : []).map((id: unknown) => peerKey(id)).filter(Boolean);
+
+    const listRemotePeers = (): Array<{ id: string; viaGateway: string; ts: number }> => {
+        const now = Date.now();
+        const out: Array<{ id: string; viaGateway: string; ts: number }> = [];
+        for (const [id, entry] of remotePeers) {
+            if (now - entry.ts > REMOTE_PEER_TTL_MS) {
+                remotePeers.delete(id);
+                continue;
+            }
+            out.push({ id, viaGateway: entry.viaGateway, ts: entry.ts });
+        }
+        return out;
+    };
+
+    const registerHubLink = (gatewayId: string, send: (frame: Record<string, unknown>) => void | null) => {
+        hubLinks.set(peerKey(gatewayId), send);
+    };
+
+    /** Normalised originator of a frame. */
+    const frameSourceId = (frame: Record<string, unknown>, fallback: string): string =>
+        peerKey(frame.from || frame.sender || frame.byId || fallback);
+
+    /**
+     * Links to neighbouring gateways, as seen from here: outbound hub links plus
+     * neighbouring gateways connected to us as /ws clients (their policy has
+     * flags.gateway). A frame is never sent back to the gateway it came from.
+     */
+    const gatewaySenders = (sourceKey: string, relayVia: string[]): Array<{ gatewayId: string; send: (frame: Record<string, unknown>) => void | null }> => {
+        const out: Array<{ gatewayId: string; send: (frame: Record<string, unknown>) => void | null }> = [];
+        const taken = new Set<string>([...relayVia, sourceKey]);
+        for (const [gatewayId, send] of hubLinks.entries()) {
+            if (taken.has(gatewayId)) continue;
+            taken.add(gatewayId);
+            out.push({ gatewayId, send });
+        }
+        for (const entry of clients.values()) {
+            if (!isGatewayClient(entry)) continue;
+            const gatewayId = peerKey(entry.userIdKey || entry.peerId || entry.userId);
+            if (!gatewayId || taken.has(gatewayId)) continue;
+            taken.add(gatewayId);
+            out.push({
+                gatewayId,
+                send: (frame) => {
+                    try {
+                        entry.ws.send(JSON.stringify(frame));
+                        return undefined;
+                    } catch {
+                        return null;
+                    }
+                }
+            });
+        }
+        return out;
+    };
+
+    const relayToGateways = (frame: Record<string, unknown>, targets: string[], sourceUserId: string): number => {
+        const source = frameSourceId(frame, sourceUserId);
+        const relayVia = relayViaOf(frame);
+        // Already transited this hub (came back through a loop) → local delivery only.
+        if (relayVia.includes(peerKey(SELF_ID))) return 0;
+        const wireFrame = {
+            ...frame,
+            destinations: targets,
+            nodes: targets,
+            [RELAY_VIA_KEY]: [...relayVia, SELF_ID]
+        };
+        let sent = 0;
+        for (const { gatewayId, send } of gatewaySenders(source, relayVia)) {
+            if (send(wireFrame) === null) continue;
+            sent += 1;
+            void gatewayId;
+        }
+        if (!isBulkFilesFrame(frame)) {
+            console.log(JSON.stringify({
+                channel: "cwsp-route",
+                event: "hub-relay",
+                from: SELF_ID,
+                targets,
+                what: frame.type || frame.what,
+                relayVia: wireFrame[RELAY_VIA_KEY],
+                sent
+            }));
+        }
+        return sent;
+    };
+
+    /** A local /ws client that answers to `target` (ids are indexed normalised). */
+    const liveClientFor = (target: string): ClientInfo | undefined => {
+        const wanted = peerKey(target);
+        const bare = wanted.replace(/^l-/, "");
+        for (const entry of clients.values()) {
+            if (entry.reverse || isGatewayClient(entry)) continue;
+            const key = peerKey(entry.peerId || entry.userIdKey || entry.userId);
+            if (key === wanted || key.replace(/^l-/, "") === bare) return entry;
+        }
+        return undefined;
+    };
+
+    /**
+     * A frame arrived from a neighbouring gateway: deliver it to local clients and
+     * remember its originator for the merged peer registry. It is never relayed
+     * further from here — the gateway it came from already did what it could.
+     */
+    const ingestRelayedFrame = (frame: Record<string, unknown>, meta: { gatewayId: string; send: (frame: Record<string, unknown>) => void }) => {
+        void meta;
+        const gatewayKey = peerKey(meta.gatewayId);
+        const source = frameSourceId(frame, meta.gatewayId);
+        if (source && source !== peerKey(SELF_ID) && source !== gatewayKey) {
+            remotePeers.set(source, { viaGateway: gatewayKey, ts: Date.now() });
+        }
+        if (relayViaOf(frame).includes(peerKey(SELF_ID))) return;
+        const type = String(frame.type || frame.what || "");
+        if (!isBulkFilesFrame(frame)) {
+            console.log(JSON.stringify({
+                channel: "cwsp-route",
+                event: "hub-inbound",
+                local: SELF_ID,
+                via: meta.gatewayId,
+                from: source,
+                what: type
+            }));
+        }
+        const payload = frame.payload ?? frame.data;
+        const destinations = Array.isArray(frame.destinations) ? frame.destinations : Array.isArray(frame.nodes) ? frame.nodes : [];
+        const envelopeFor = (target: string) => ({
+            type,
+            what: frame.what || type,
+            op: frame.op,
+            payload,
+            data: payload,
+            from: source,
+            source,
+            byId: frame.byId || source,
+            sender: source,
+            uuid: frame.uuid,
+            timestamp: frame.timestamp || Date.now(),
+            to: target,
+            target: target,
+            targetId: target,
+            targetDeviceId: target,
+            deviceId: target,
+            userId: target,
+            via: "gateway"
+        });
+        if (destinations.length === 0 || destinations.includes("*")) {
+            for (const entry of clients.values()) {
+                if (entry.reverse || isGatewayClient(entry)) continue;
+                try {
+                    entry.ws.send(JSON.stringify(envelopeFor(entry.peerId || entry.userIdKey || entry.userId)));
+                } catch {
+                    /* client gone */
+                }
+            }
+            return;
+        }
+        for (const target of destinations) {
+            const client = liveClientFor(String(target));
+            if (!client) continue;
+            try {
+                client.ws.send(JSON.stringify(envelopeFor(client.peerId || client.deviceId || String(target))));
+            } catch {
+                /* client gone */
+            }
+        }
     };
 
     const notify = (userId: string, type: string, data?: any) => {
@@ -1772,6 +2006,10 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
         getConnectedDevices,
         getConnectedPeerProfiles,
         getConnectionRegistry,
+        relayToGateways,
+        ingestRelayedFrame,
+        registerHubLink,
+        listRemotePeers,
         close,
         getUserId
     };

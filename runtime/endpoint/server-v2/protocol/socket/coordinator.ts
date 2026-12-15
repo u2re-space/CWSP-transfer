@@ -148,35 +148,83 @@ export const populateToOthers = (
     nodes: string[] = ["*"],
     selfId?: string,
     op?: "ask" | "act" | "resolve" | "result" | "error",
-    options?: { rejectOnFailure?: boolean }
+    options?: { rejectOnFailure?: boolean; fromGateway?: boolean }
 ) => { 
     const promisedArray: Array<Promise<any>> = [];
     const requestedNodes = Array.isArray(nodes)
         ? uniqueNodeIds(nodes.filter((nodeId) => String(nodeId || "").trim().length > 0))
         : ["*"];
-    const candidateNodes = requestedNodes.includes("*")
+    const isBroadcast = requestedNodes.includes("*");
+    const candidateNodes = isBroadcast
         ? [...Array.from(knownClients.keys()), ...Array.from(nodeMap.keys())]
         : requestedNodes;
     const rejectOnFailure = options?.rejectOnFailure === true;
+    // WHY gateway relay: fan-out used to stop at local sockets and then dial the
+    // target directly, so a node behind ANOTHER gateway was unreachable and its
+    // announcements never crossed hubs. Reuse an existing gateway link first
+    // (network.mdc); a packet that already transited THIS hub is never forwarded
+    // again, which is what keeps two gateways from bouncing packets forever.
+    const relayVia = packetRelayVia(packet);
+    const transitHere = Boolean(selfId) && relayVia.some((id) => areNodeIdsEquivalent(id, selfId as string));
+    // Every gateway link, independent of what may be relayed below: a broadcast
+    // must never be handed to a gateway as a plain local recipient.
+    const gatewayLinks = gatewayRelayWrappers(selfId, []);
+    // WHY by raw socket: the same connection can be wrapped by more than one
+    // SocketWrapper object (inbound handler vs. dial cache); identity of the
+    // wrapper is not a reliable key.
+    const gatewaySockets = new Set<unknown>(gatewayLinks.map((gateway) => gateway.socket));
+    // `fromGateway`: the packet arrived on a gateway link. It is fanned out to LOCAL
+    // leaves only — never back out to a gateway, whatever its relayVia says (a
+    // relay in between may have stripped the field). Trusting the field alone let
+    // two gateways echo one broadcast back and forth until the logs rotated.
+    const gateways = transitHere || options?.fromGateway === true
+        ? []
+        : gatewayLinks.filter((wrapper) => {
+            const gatewayId = resolveGatewayPeerId(wrapper, wrapper.peerId || wrapper.socketId);
+            return !relayVia.some((id) => areNodeIdsEquivalent(id, gatewayId));
+        });
+    packet.op = (op ||= packet?.op);
+    packet.byId ||= selfId;
+    packet.nodes = uniqueNodeIds(excludeSelf(packet.nodes, selfId));
     for (const nodeId of uniqueNodeIds(excludeSelf(candidateNodes, selfId)).filter((nodeId) => nodeId && nodeId !== "*")) { 
-        const localWrappers = resolveLocalSocketWrappersForTarget(nodeId);
-        const dispatchList =
+        // WHY: a broadcast reaches a neighbouring gateway once, as the stamped relay
+        // copy below. Resolving "*" over the gateway's own aliases sent it a raw copy
+        // per alias, which the far hub relayed back as if it were new.
+        const localWrappers = isBroadcast
+            ? resolveLocalSocketWrappersForTarget(nodeId).filter((entry) => {
+                const candidate = entry as SocketWrapper;
+                return !(candidate && typeof candidate === "object" && gatewaySockets.has(candidate.socket));
+            })
+            : resolveLocalSocketWrappersForTarget(nodeId);
+        // Order: local socket → native /ws client → neighbouring gateway → direct dial.
+        const viaNative = !isBroadcast && localWrappers.length === 0 && deliverToNative(nodeId, packet);
+        const viaGateway = !isBroadcast && !viaNative && localWrappers.length === 0 && gateways.length > 0;
+        const dispatchList: Array<SocketWrapper | Promise<SocketWrapper | undefined> | undefined> =
             localWrappers.length > 0
                 ? localWrappers
-                : [findOrInitiateConnection(nodeId, selfId) as SocketWrapper | Promise<SocketWrapper | undefined> | undefined];
+                : viaGateway
+                    ? gateways
+                    : viaNative
+                        ? []
+                        : [findOrInitiateConnection(nodeId, selfId) as SocketWrapper | Promise<SocketWrapper | undefined> | undefined];
         for (const entry of dispatchList) {
             const promise = Promise.resolve(entry);
             promisedArray.push(promise.then((socket) => {
-                packet.nodes = uniqueNodeIds(excludeSelf(packet.nodes, selfId));
-                packet.op = (op ||= packet?.op);
-                packet.byId ||= selfId;
+                if (isBroadcast && socket && gatewaySockets.has((socket as SocketWrapper).socket)) {
+                    // Resolved to a gateway link after all (promise-cached entry): the
+                    // gateway receives the stamped relay copy below instead.
+                    return undefined;
+                }
                 if (!socket) {
                     if (!rejectOnFailure) {
                         return undefined;
                     }
                     throw new Error(`Unable to connect to node: ${nodeId}`);
                 }
-                return socket.direct(channel, sanitizePacketForWire(packet as Packet));
+                const wirePacket = viaGateway
+                    ? relayPacketFor([nodeId], packet, relayVia, selfId)
+                    : packet;
+                return socket.direct(channel, sanitizePacketForWire(wirePacket as Packet));
             })?.catch?.((err) => { 
                 if (rejectOnFailure) {
                     traceSocket("forward-error", {
@@ -199,8 +247,164 @@ export const populateToOthers = (
             }));
         }
     }
+    // WHY one copy per gateway: a broadcast is fanned out by the RECEIVING hub to
+    // its own leaves, so it must not be duplicated per unknown node id here.
+    if (isBroadcast) {
+        deliverToNative("*", packet);
+        if (gateways.length > 0) {
+            const wirePacket = relayPacketFor("*", packet, relayVia, selfId);
+            for (const gateway of gateways) {
+                promisedArray.push(Promise.resolve(gateway).then((socket) =>
+                    socket.direct(channel, sanitizePacketForWire(wirePacket))
+                ));
+            }
+        }
+    }
     return promisedArray;
 }
+
+/**
+ * Native `/ws` clients (phones, desk) are not socket.io wrappers, so fan-out hands
+ * their share to the native hub through this hook. Wired by server-v2/index.ts.
+ * @returns true when a native client was served
+ */
+let nativeDeliveryHook: ((nodeId: string, packet: Packet) => boolean) | null = null;
+
+export const setNativeDeliveryHook = (hook: ((nodeId: string, packet: Packet) => boolean) | null): void => {
+    nativeDeliveryHook = hook;
+};
+
+const deliverToNative = (nodeId: string, packet: Packet): boolean => {
+    if (!nativeDeliveryHook) return false;
+    try {
+        return nativeDeliveryHook(nodeId, packet) === true;
+    } catch {
+        return false;
+    }
+};
+
+/**
+ * Peers served by a NEIGHBOURING gateway, learned from the packets that gateway
+ * relays (see packetRelayVia). The native /ws registry merges them into
+ * `network:peerRegistry`, which is how nodes behind different gateways discover
+ * each other. Same lifetime as a self-announce: peers move between networks.
+ */
+const REMOTE_PEER_TTL_MS = 5 * 60 * 1000;
+const remotePeers = new Map<string, { viaGateway: string; ts: number }>();
+
+export const rememberRemotePeer = (peerId: string, viaGateway: string, now = Date.now()): void => {
+    if (!peerId || !viaGateway) return;
+    remotePeers.set(peerId, { viaGateway, ts: now });
+};
+
+export const listRemotePeers = (now = Date.now()): Array<{ id: string; viaGateway: string; ts: number }> => {
+    const out: Array<{ id: string; viaGateway: string; ts: number }> = [];
+    for (const [id, entry] of remotePeers) {
+        if (now - entry.ts > REMOTE_PEER_TTL_MS) {
+            remotePeers.delete(id);
+            continue;
+        }
+        out.push({ id, viaGateway: entry.viaGateway, ts: entry.ts });
+    }
+    return out;
+};
+
+/** Hubs a packet already passed through (see gatewayRelayWrappers). */
+export const RELAY_VIA_KEY = "relayVia";
+
+export const packetRelayVia = (packet: Packet | undefined | null): string[] => {
+    const raw = (packet as Record<string, unknown> | undefined | null)?.[RELAY_VIA_KEY];
+    return Array.isArray(raw)
+        ? raw.map((entry) => String(entry || "").trim()).filter(Boolean)
+        : [];
+};
+
+/** Copy of `packet` addressed to `nodes` and stamped with this hub as transit. */
+const relayPacketFor = (
+    nodes: string[] | "*",
+    packet: Packet,
+    relayVia: string[],
+    selfId?: string
+): Packet => ({
+    ...packet,
+    nodes: nodes === "*" ? ["*"] : nodes,
+    [RELAY_VIA_KEY]: [...relayVia, ...(selfId ? [selfId] : [])]
+});
+
+/**
+ * Canonical registry id of a connected peer. An INBOUND gateway link is cached
+ * under its bare socket id only, so fall back to the ids it put in its handshake.
+ */
+export const resolveGatewayPeerId = (wrapper: SocketWrapper, peerInstanceId: string): string => {
+    const direct =
+        resolveKnownClientIdForPeerInstance(peerInstanceId)
+        || resolveKnownClientIdForPeerInstance(wrapper.peerId || "")
+        || resolveKnownClientId(wrapper.peerId || "");
+    if (direct) return direct;
+    const socket = wrapper.socket as { handshake?: { auth?: Record<string, unknown> } } | undefined;
+    const query = socket ? getSocketHandshakeQuery(socket as any) : {};
+    const hinted = normalizeNodeId(
+        socket?.handshake?.auth?.clientId
+        || socket?.handshake?.auth?.userId
+        || query.clientId
+        || query.userId
+        || ""
+    );
+    return resolveKnownClientId(hinted) || hinted || wrapper.peerId || peerInstanceId;
+};
+
+/**
+ * Policy lookup for gateway detection. WHY pluggable: the live engine's policy
+ * map (`engine.policyMap`, the same source the native /ws hub verifies against)
+ * is not the same table as `knownClients`; resolving a gateway through the
+ * latter worked offline but not on a running hub.
+ */
+let gatewayPolicyLookup: ((id: string) => Record<string, any> | undefined) | null = null;
+
+export const setGatewayPolicyLookup = (lookup: ((id: string) => Record<string, any> | undefined) | null): void => {
+    gatewayPolicyLookup = lookup;
+};
+
+/**
+ * Connected gateways (policy `flags.gateway: true`) that may carry a packet on.
+ * Gateways already listed in `relayVia` are skipped — that excludes the link the
+ * packet arrived on and every hub it already visited.
+ */
+export const gatewayRelayWrappers = (selfId?: string, relayVia: string[] = []): SocketWrapper[] => {
+    const out: SocketWrapper[] = [];
+    // WHY: nodeMap holds one entry per alias (L-200, l-200, 192.168.0.200, …) all
+    // pointing at the SAME socket — relay once per connection, not per alias. The
+    // id is resolved per key first, because a bare socket-id key may not resolve
+    // while one of its aliases does.
+    const seen = new Set<SocketWrapper>();
+    for (const [peerInstanceId, cached] of nodeMap.entries()) {
+        const wrapper = cached as SocketWrapper;
+        if (!wrapper || typeof wrapper.direct !== "function" || seen.has(wrapper)) continue;
+        const gatewayId = resolveGatewayPeerId(wrapper, peerInstanceId);
+        if (!gatewayId || areNodeIdsEquivalent(gatewayId, selfId || "")) continue;
+        if (relayVia.some((id) => areNodeIdsEquivalent(id, gatewayId))) continue;
+        const policy = gatewayPolicyLookup
+            ? gatewayPolicyLookup(gatewayId)
+            : (knownClients.get(gatewayId) || knownClients.get(peerInstanceId)) as Record<string, any> | undefined;
+        if (policy?.flags?.gateway !== true) continue;
+        seen.add(wrapper);
+        out.push(wrapper);
+    }
+    if (out.length === 0 && process.env.CWS_GATEWAY_RELAY_DEBUG === "1") {
+        const rows = [...nodeMap.entries()].map(([key, cached]) => {
+            const wrapper = cached as SocketWrapper;
+            if (!wrapper || typeof wrapper.direct !== "function") return `${key.slice(0, 10)}:promise`;
+            const id = resolveGatewayPeerId(wrapper, key);
+            return `${key.slice(0, 10)}→${id}[gw=${(knownClients.get(id) as Record<string, any> | undefined)?.flags?.gateway}]`;
+        });
+        console.log(JSON.stringify({ channel: "cwsp-route", event: "gateway-scan", local: selfId, rows }));
+    }
+    return out;
+};
+
+/** Bulk file traffic (chunk / ack / progress) is relayed but not route-logged. */
+export const isBulkFilesPacket = (what: unknown): boolean =>
+    /^files:(chunk|chunk-ack|progress|done)/i.test(String(what || ""));
 
 //
 export const excludeSelf = (lists: string[], self: string) => { 
@@ -933,6 +1137,29 @@ export class SocketWrapper {
                 nodes: uniqueNodeIds([packet?.byId || this.socketId || this.peerId, ...packet?.nodes, this.socketId, this.peerId]),
                 uuid
             });
+            // WHY: a leaf served by a neighbouring gateway is only visible here
+            // through the packets that gateway relays — remember it so the
+            // merged peerRegistry can hand it to local nodes.
+            const inboundRelayVia = packetRelayVia(packet);
+            if (inboundRelayVia.length > 0) {
+                if (!isBulkFilesPacket(packet?.what)) {
+                    console.log(JSON.stringify({
+                        channel: "cwsp-route",
+                        event: "gateway-inbound",
+                        local: this.selfId,
+                        via: inboundRelayVia,
+                        from: packet?.from || packet?.byId,
+                        what: packet?.what,
+                        op: packet?.op,
+                        nodes: packet?.nodes
+                    }));
+                }
+                const leafId = normalizeNodeId(packet?.from || packet?.byId);
+                const viaGateway = inboundRelayVia[inboundRelayVia.length - 1];
+                if (leafId && !areNodeIdsEquivalent(leafId, this.selfId) && !areNodeIdsEquivalent(leafId, viaGateway)) {
+                    rememberRemotePeer(leafId, viaGateway);
+                }
+            }
             if (uuid && this.resolvers.has(uuid) && ["resolve", "result", "error"].includes(packet?.op || "")) {
                 if (packet.result) {
                     this.resolvers.get(uuid)?.resolve?.(this.unpackPayload(packet?.result));
@@ -951,7 +1178,8 @@ export class SocketWrapper {
             const forwarded = isTokenHandshake
                 ? []
                 : populateToOthers("data", forwardPrepared.packet as Packet, excludeSelf(packet?.nodes, this.selfId), this.selfId, packet?.op, {
-                    rejectOnFailure: shouldRejectForwarded
+                    rejectOnFailure: shouldRejectForwarded,
+                    fromGateway: gatewayRelayWrappers(this.selfId).includes(this)
                 });
             traceSocket("route-decision", {
                 local: this.selfId,
@@ -1554,7 +1782,21 @@ export const initiateConnection = async (forId: string, fromId: string): Promise
                     tlsServername,
                     socketId: (rawSocket as any)?.id
                 });
-                finish(new SocketWrapper(rawSocket, fromId, token));
+                const wrapper = new SocketWrapper(rawSocket, fromId, token);
+                // WHY: without eviction a link that later drops (peer hub restarted)
+                // stays cached as "live", preconnect never re-dials, and the two
+                // gateways silently stop talking to each other.
+                rawSocket.on("disconnect", () => {
+                    // Only evict the cache if it still points at THIS socket: a newer
+                    // dial may already have replaced it, and dropping that entry made
+                    // preconnect re-dial on every cycle (18 dials / 10 min observed).
+                    const cachedHere = resolveLocalSocketWrappersForTarget(forId).some((entry) => {
+                        const wrapper = entry as SocketWrapper;
+                        return Boolean(wrapper) && typeof wrapper === "object" && wrapper.socket === rawSocket;
+                    });
+                    if (cachedHere) deleteCachedNodeConnection(forId, rawSocket.id);
+                });
+                finish(wrapper);
             };
             const onError = (error?: unknown) => {
                 const normalizedError = String((error as any)?.message || error || "");

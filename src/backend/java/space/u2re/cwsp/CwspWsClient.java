@@ -102,6 +102,21 @@ public final class CwspWsClient {
     private volatile String lastGoodHubCandidate = "";
     /** Peer Control `/ws` pool — LAN autonomy when hub is down. */
     private final ConcurrentHashMap<String, WebSocket> peerSockets = new ConcurrentHashMap<>();
+    /**
+     * Mirror links to the OTHER hub candidates (multi-hub).
+     * WHY: with one active hub a phone that had failed over to another gateway became
+     * unreachable for everyone still on the first one — intents, asks and files:offer
+     * never arrived. Every outbound packet is sent once per link; inbound frames that
+     * carry a uuid are applied once (see handleInbound), so gateways that are linked
+     * to each other never double-apply anything.
+     */
+    private final ConcurrentHashMap<String, WebSocket> hubMirrors = new ConcurrentHashMap<>();
+    private final java.util.Set<String> seenInboundUuids =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final java.util.concurrent.ConcurrentLinkedDeque<String> seenInboundOrder =
+            new java.util.concurrent.ConcurrentLinkedDeque<>();
+    private static final int INBOUND_DEDUPE_MAX = 2000;
+    private static final long MIRROR_RECONNECT_MS = 4000L;
     private static final int PEER_POOL_MAX = 8;
     /** Wall-clock of last inbound WS frame (any type) — half-open detection. */
     private volatile long lastInboundMs = 0L;
@@ -253,6 +268,85 @@ public final class CwspWsClient {
     }
 
     /** Close the live socket but keep reconnect intent. */
+    /** Open a link to every hub candidate except the active one; drop stale links. */
+    private void connectMirrors(String activeBase) {
+        List<String> candidates = hubCandidates;
+        for (String base : new ArrayList<>(hubMirrors.keySet())) {
+            if (base.equals(activeBase) || !candidates.contains(base)) {
+                WebSocket stale = hubMirrors.remove(base);
+                if (stale != null) {
+                    try {
+                        stale.close(1000, "stale-mirror");
+                    } catch (Exception ignored) {
+                        /* best-effort */
+                    }
+                }
+            }
+        }
+        if (!wantConnected.get()) return;
+        for (String base : candidates) {
+            if (base.equals(activeBase)) continue;
+            openMirror(base);
+        }
+    }
+
+    private void openMirror(final String base) {
+        if (!wantConnected.get() || hubMirrors.containsKey(base)) return;
+        String url = buildWsUrl(base);
+        if (url == null) return;
+        Request request = new Request.Builder().url(url).build();
+        http.newWebSocket(request, new WebSocketListener() {
+            @Override
+            public void onOpen(WebSocket webSocket, Response response) {
+                hubMirrors.put(base, webSocket);
+                Log.i(TAG, "[socket:mirror-connect] url=" + redactUrl(base) + " mirrors=" + hubMirrors.size());
+            }
+
+            @Override
+            public void onMessage(WebSocket webSocket, String text) {
+                handleInbound(text);
+            }
+
+            @Override
+            public void onClosed(WebSocket webSocket, int code, String reason) {
+                mirrorClosed(base, webSocket);
+            }
+
+            @Override
+            public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+                mirrorClosed(base, webSocket);
+            }
+        });
+    }
+
+    private void mirrorClosed(String base, WebSocket webSocket) {
+        hubMirrors.remove(base, webSocket);
+        if (!wantConnected.get()) return;
+        bgHandler.postDelayed(() -> openMirror(base), MIRROR_RECONNECT_MS);
+    }
+
+    private void closeMirrors() {
+        for (String base : new ArrayList<>(hubMirrors.keySet())) {
+            WebSocket mirror = hubMirrors.remove(base);
+            if (mirror == null) continue;
+            try {
+                mirror.close(1000, "service-stop");
+            } catch (Exception ignored) {
+                /* best-effort */
+            }
+        }
+    }
+
+    private void sendToMirrors(String body) {
+        for (WebSocket mirror : hubMirrors.values()) {
+            try {
+                mirror.send(body);
+            } catch (Exception ignored) {
+                /* the mirror's close handler re-opens it */
+            }
+        }
+    }
+
     private void softDropSocket(String reason) {
         Runnable drop = () -> {
             bgHandler.removeCallbacks(pingTask);
@@ -311,6 +405,7 @@ public final class CwspWsClient {
         bgHandler.post(() -> {
             bgHandler.removeCallbacks(pingTask);
             bgHandler.removeCallbacksAndMessages(null);
+            closeMirrors();
             if (socket != null) {
                 try {
                     socket.close(1000, "service-stop");
@@ -334,6 +429,13 @@ public final class CwspWsClient {
         if (preferBt && emission.BluetoothTransfer.sendPacket(appContext, packet)) {
             Log.i(TAG, "wire-send-bluetooth-prefer what=" + packet.get("what"));
             return true;
+        }
+        // Multi-hub: once per mirror link (independent of the active socket's state);
+        // receivers dedupe by uuid.
+        try {
+            sendToMirrors(mapToJson(packet).toString());
+        } catch (Exception ignored) {
+            /* mirrors are best-effort */
         }
         // Hub primary while healthy.
         if (open.get() && socket != null && !isInboundStale()) {
@@ -761,6 +863,8 @@ public final class CwspWsClient {
                 // WHY: continuous path mesh — probe Cap peers + gateways after hello.
                 PathCapabilityMesh.start(appContext, CwspWsClient.this);
                 PathCapabilityMesh.scheduleRefresh("ws-open");
+                // Multi-hub: link the remaining candidates too (see hubMirrors).
+                connectMirrors(selectedHubBase);
             }
 
             @Override
@@ -851,6 +955,21 @@ public final class CwspWsClient {
             // WHY: keep `what` effectively final for lambdas — never reassign after resolve.
             // Prefer files:* before clipboard heuristics (purpose=storage + empty what).
             final String what = resolveInboundWhat(packet);
+            // Multi-hub dedupe: one frame can arrive on several links (mirrors, or
+            // gateways linked to each other). Frames carrying a uuid are applied once;
+            // bulk file chunks keep their own (transfer, batch, index) identity.
+            final Object inboundUuid = packet.get("uuid");
+            if (inboundUuid instanceof String && !((String) inboundUuid).isEmpty()
+                    && (what == null || !what.startsWith("files:chunk"))) {
+                String uuidKey = (String) inboundUuid;
+                if (!seenInboundUuids.add(uuidKey)) return;
+                seenInboundOrder.addLast(uuidKey);
+                while (seenInboundOrder.size() > INBOUND_DEDUPE_MAX) {
+                    String oldest = seenInboundOrder.pollFirst();
+                    if (oldest == null) break;
+                    seenInboundUuids.remove(oldest);
+                }
+            }
             // WHY: path-capability mesh announces share /ws — never clipboard/files UI.
             if (PathCapabilityMesh.WHAT.equals(what)
                     || "network.pathCapability".equals(what)

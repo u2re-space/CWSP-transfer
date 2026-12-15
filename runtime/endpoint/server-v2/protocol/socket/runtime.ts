@@ -4,16 +4,23 @@ import type { Server as HttpsServer } from "node:https";
 import type { Packet } from "./types.ts";
 import { inferWhatFromLegacyType } from "./packet.ts";
 import {
+    RELAY_VIA_KEY,
     SELF_DATA,
     areNodeIdsEquivalent,
     findOrInitiateConnection,
+    gatewayRelayWrappers,
     internalNodeMap,
+    isBulkFilesPacket,
     knownClients,
     loadFromClientsConfig,
     makeSocketServer,
+    packetRelayVia,
+    resolveGatewayPeerId,
     resolveKnownClientIdForPeerInstance,
     resolveKnownClientId,
-    socketMatchesRoutingTarget
+    resolveLocalSocketWrappersForTarget,
+    socketMatchesRoutingTarget,
+    type SocketWrapper
 } from "./coordinator.ts";
 
 type SocketServerInput = HttpServer | HttpsServer;
@@ -57,6 +64,9 @@ const splitList = (value: unknown): string[] => {
 };
 
 const packetClone = (packet: Packet): Packet => JSON.parse(JSON.stringify(packet || {})) as Packet;
+
+/** Packet uuids this hub already relayed to a gateway (10 s window). */
+const relayedPacketIds = new Set<string>();
 
 const collectTargetIds = (packet: Packet): string[] => {
     const targets = new Set<string>();
@@ -125,9 +135,10 @@ export class ServerV2SocketRuntime {
         };
     }
 
-    multicast(_ownerId: string, payload: Record<string, unknown>, _namespace?: string): boolean {
+    multicast(_ownerId: string, payload: Record<string, unknown>, _namespace?: string, exclude?: Set<unknown>): boolean {
         let delivered = false;
         for (const socket of internalNodeMap.values()) {
+            if (exclude?.has(socket)) continue;
             socket.emit("data", payload);
             delivered = true;
         }
@@ -150,9 +161,20 @@ export class ServerV2SocketRuntime {
         if (!outbound.byId) outbound.byId = this.selfId;
         if (!outbound.from) outbound.from = this.selfId;
         if (!outbound.timestamp) outbound.timestamp = Date.now();
-
         if (!targets.length || targets.includes("*")) {
-            return this.multicast(this.selfId, outbound);
+            // WHY: a gateway link gets the stamped relay copy below, never the raw
+            // local multicast (that copy carried no relayVia and fed the echo storm).
+            const gatewaySockets = new Set<unknown>(
+                gatewayRelayWrappers(this.selfId, []).map((gateway) => gateway.socket)
+            );
+            const delivered = this.multicast(this.selfId, outbound, undefined, gatewaySockets);
+            // WHY: peer discovery is hub-mediated (network:pathCapability announces
+            // are stored per hub and served via network:peerRegistry). A broadcast
+            // used to stop at the local sockets, so two gateways never learned
+            // each other's leaves and nodes behind different gateways could not
+            // discover one another. The receiving hub fans it out to its leaves.
+            const relayed = this.relayToGateways(outbound, "*");
+            return delivered || relayed > 0;
         }
 
         let delivered = false;
@@ -168,12 +190,12 @@ export class ServerV2SocketRuntime {
                 }
             }
         }
-        if (pendingTargets.length && this.socketServer) {
-            const relaySocket = this.findGatewayRelayConnection(pendingTargets);
-            if (relaySocket) {
-                relaySocket.emit("data", { ...outbound, nodes: pendingTargets });
+        if (pendingTargets.length) {
+            // Gateway first (existing link, stamped as transit); direct dial last.
+            const relayed = this.relayToGateways({ ...outbound, nodes: pendingTargets }, pendingTargets, pendingTargets);
+            if (relayed > 0) {
                 delivered = true;
-            } else {
+            } else if (this.socketServer) {
                 this.socketServer.populate({ ...outbound, nodes: pendingTargets }, pendingTargets);
                 delivered = true;
             }
@@ -182,6 +204,62 @@ export class ServerV2SocketRuntime {
             delivered = true;
         }
         return delivered;
+    }
+
+    /**
+     * Hand a packet to every neighbouring gateway (policy `flags.gateway: true`).
+     * The packet is stamped with this hub as transit (relayVia), which is what
+     * stops gateways from bouncing it back and forth. Shared by both ingress
+     * paths: socket.io/HTTP (`dispatchPacket`) and the native /ws hub.
+     * @returns number of gateways that accepted the packet
+     */
+    relayToGateways(packet: Packet, nodes: string[] | "*", skipTargets: string[] = []): number {
+        const outbound = packetClone(packet);
+        if (!outbound.byId) outbound.byId = this.selfId;
+        if (!outbound.from) outbound.from = this.selfId;
+        if (!outbound.timestamp) outbound.timestamp = Date.now();
+        const relayVia = packetRelayVia(outbound);
+        if (relayVia.some((id) => areNodeIdsEquivalent(id, this.selfId))) return 0;
+        // Storm breaker: one relay per packet uuid AND direction. A relay that loses
+        // its relayVia (stripped by an intermediary) would otherwise be relayed again
+        // on every hop. Replies share the ask's uuid, so they get their own bucket.
+        const relayKey = outbound.uuid
+            ? `${outbound.uuid}:${["resolve", "result", "error"].includes(String(outbound.op || "")) ? "reply" : "req"}`
+            : "";
+        if (relayKey) {
+            if (relayedPacketIds.has(relayKey)) return 0;
+            relayedPacketIds.add(relayKey);
+            setTimeout(() => relayedPacketIds.delete(relayKey), 10_000).unref?.();
+        }
+        const wirePacket = {
+            ...outbound,
+            nodes: nodes === "*" ? ["*"] : [...nodes],
+            [RELAY_VIA_KEY]: [...relayVia, this.selfId]
+        } as Packet;
+        let sent = 0;
+        const via = gatewayRelayWrappers(this.selfId, relayVia);
+        for (const gateway of via) {
+            if (skipTargets.some((targetId) => socketMatchesRoutingTarget(gateway.peerId || gateway.socketId, targetId))) {
+                continue;
+            }
+            gateway.direct("data", wirePacket);
+            sent += 1;
+        }
+        // Route log (see network.mdc "Route log channel"): explains every hub-to-hub hop.
+        if (!isBulkFilesPacket(outbound.what || outbound.type)) {
+            console.log(JSON.stringify({
+                channel: "cwsp-route",
+                event: "gateway-relay",
+                from: this.selfId,
+                gateways: via.map((gateway) => resolveGatewayPeerId(gateway, gateway.peerId || gateway.socketId)),
+                skipped: via.length - sent,
+                relayVia,
+                what: outbound.what || outbound.type,
+                op: outbound.op,
+                nodes: wirePacket.nodes
+            }));
+        }
+        return sent;
     }
 
     sendLegacyMessage(targets: string[], type: string, data: unknown, from?: string): boolean {
@@ -199,29 +277,24 @@ export class ServerV2SocketRuntime {
     }
 
     private hasEquivalentLiveConnection(targetId: string): boolean {
-        for (const connectedId of internalNodeMap.keys()) {
-            if (socketMatchesRoutingTarget(connectedId, targetId)) {
+        for (const [connectedId, socket] of internalNodeMap.entries()) {
+            if (!socketMatchesRoutingTarget(connectedId, targetId)) continue;
+            // WHY: only a socket that is really open counts. A dropped link stays in
+            // the map until its disconnect is processed; trusting the cache here kept
+            // preconnect from re-dialling a restarted peer gateway.
+            if ((socket as { connected?: boolean } | undefined)?.connected === false) continue;
+            return true;
+        }
+        // An outbound dial is registered under its technical peer-instance id, not
+        // under the target id — consult the dial cache as well, or preconnect keeps
+        // opening duplicate links to an already connected gateway.
+        for (const entry of resolveLocalSocketWrappersForTarget(targetId)) {
+            const wrapper = entry as SocketWrapper;
+            if (wrapper && typeof wrapper === "object" && (wrapper.socket as { connected?: boolean } | undefined)?.connected) {
                 return true;
             }
         }
         return false;
-    }
-
-    private findGatewayRelayConnection(targetIds: string[]): { emit: (event: string, payload: unknown) => void } | null {
-        const seenSockets = new Set<object>();
-        for (const [peerInstanceId, socket] of internalNodeMap.entries()) {
-            if (!socket || typeof socket !== "object") continue;
-            if (seenSockets.has(socket as object)) continue;
-            seenSockets.add(socket as object);
-            const relayId = resolveKnownClientIdForPeerInstance(peerInstanceId) || normalizeString(peerInstanceId);
-            if (!relayId || areNodeIdsEquivalent(relayId, this.selfId)) continue;
-            if (targetIds.some((targetId) => socketMatchesRoutingTarget(peerInstanceId, targetId))) continue;
-            const relayConfig = asRecord(knownClients.get(relayId) || knownClients.get(peerInstanceId));
-            if (asRecord(relayConfig.flags).gateway === true && typeof (socket as any).emit === "function") {
-                return socket as { emit: (event: string, payload: unknown) => void };
-            }
-        }
-        return null;
     }
 
     private resolveBridgePreconnectTargets(): string[] {

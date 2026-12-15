@@ -1426,9 +1426,14 @@ export async function main(): Promise<void> {
                 }
                 return false;
             }
-            return action === "take"
-                ? clipboardHub.takeInboundAskForPaste()
-                : clipboardHub.resolvePrompt(action);
+            // WHY: `accept` also returns the full held text so a PWA frontend can apply it
+            // through the Clipboard API — the backend cannot reach the desktop clipboard
+            // when it runs outside the interactive session. No ask-hold → plain accept.
+            if (action === "take" || action === "accept") {
+                const taken = await clipboardHub.takeInboundAskForPaste();
+                if (taken.applied || action === "take") return taken;
+            }
+            return clipboardHub.resolvePrompt(action);
         };
         if (process.env.CWSP_CLIPBOARD_HUB !== "0") {
             clipboardHub.start();
