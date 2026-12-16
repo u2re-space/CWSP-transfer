@@ -1409,13 +1409,22 @@ public final class FilesOutboundOffer {
         // so Accept hedge always has peer + gateway candidates.
         // INVARIANT: Accept order stays peer-first (hedge); do not skip mirror
         // just because destinations look LAN — a "LAN" peer may be on LTE.
-        String gatewayBase = FilesBlobStore.resolveGatewayBlobBase(app);
+        String resolvedGatewayBase = FilesBlobStore.resolveGatewayBlobBase(app);
         final boolean lanOnlyDests = allDestinationsAreLanPeers(dest);
-        if (lanOnlyDests) {
-            Log.i(TAG, "offer LAN-looking destinations — still best-effort gateway mirror"
-                    + " (Accept hedges peer→gateway) dests=" + dest
-                    + " gatewayBase=" + (gatewayBase != null ? "yes" : "no"));
+        // WHY verified, not "LAN-looking": a LAN-looking peer may be on LTE, so the
+        // mirror used to be unconditional. The path mesh probes lan-direct every
+        // ~45 s; when EVERY destination has a verified direct path the bytes travel
+        // peer-to-peer and uploading a second copy to the gateway is pure waste
+        // (bandwidth ×2, gateway disk). Any unverified destination keeps the mirror.
+        final boolean verifiedLanDirectDests = lanOnlyDests && allDestinationsLanDirectVerified(dest);
+        if (verifiedLanDirectDests) {
+            Log.i(TAG, "offer destinations verified lan-direct — skip gateway mirror dests=" + dest);
+            resolvedGatewayBase = null;
+        } else if (lanOnlyDests) {
+            Log.i(TAG, "offer LAN-looking destinations — best-effort gateway mirror dests=" + dest
+                    + " (lan-direct not verified for all)");
         }
+        final String gatewayBase = resolvedGatewayBase;
         try {
             ControlApiServer.ensureListening(app);
         } catch (Throwable t) {
@@ -1803,6 +1812,28 @@ public final class FilesOutboundOffer {
                 return false;
             }
             if (!isLanPeerDestination(d)) return false;
+        }
+        return any;
+    }
+
+    /**
+     * True when every destination currently has a VERIFIED lan-direct path
+     * (probed by {@link PathCapabilityMesh} within its freshness window).
+     * WHY: the gate for skipping the gateway mirror — see offer preparation.
+     */
+    static boolean allDestinationsLanDirectVerified(List<String> destinations) {
+        if (destinations == null || destinations.isEmpty()) return false;
+        boolean any = false;
+        for (String raw : destinations) {
+            if (raw == null) continue;
+            String d = raw.trim();
+            if (d.isEmpty()) continue;
+            any = true;
+            if ("*".equals(d) || "all".equalsIgnoreCase(d)
+                    || "broadcast".equalsIgnoreCase(d)) {
+                return false;
+            }
+            if (!PathCapabilityMesh.isLanDirectKnownUp(d)) return false;
         }
         return any;
     }

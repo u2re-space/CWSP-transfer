@@ -431,11 +431,32 @@ public final class CwspWsClient {
             return true;
         }
         // Multi-hub: once per mirror link (independent of the active socket's state);
-        // receivers dedupe by uuid.
-        try {
-            sendToMirrors(mapToJson(packet).toString());
-        } catch (Exception ignored) {
-            /* mirrors are best-effort */
+        // receivers dedupe by uuid. Broadcasts ride the active link only — every hub
+        // fans a `*` out to all of its sockets, so N links meant N copies per client.
+        Object destForFanout = packet.get("destinations");
+        if (!(destForFanout instanceof List)) destForFanout = packet.get("nodes");
+        boolean broadcastForFanout = !(destForFanout instanceof List) || ((List<?>) destForFanout).isEmpty();
+        if (!broadcastForFanout) {
+            for (Object o : (List<?>) destForFanout) {
+                String id = o != null ? String.valueOf(o).trim() : "";
+                if ("*".equals(id) || "all".equalsIgnoreCase(id) || "broadcast".equalsIgnoreCase(id)) {
+                    broadcastForFanout = true;
+                    break;
+                }
+            }
+        }
+        if (!broadcastForFanout) {
+            try {
+                sendToMirrors(mapToJson(packet).toString());
+            } catch (Exception ignored) {
+                /* mirrors are best-effort */
+            }
+        }
+        // LAN first: addressed peers with a verified direct path take the frame
+        // peer-to-peer (same Wi‑Fi / tethering), the gateway is not involved.
+        if (sendViaPeersToTargets(packet)) {
+            Log.i(TAG, "wire-send-lan-direct what=" + packet.get("what"));
+            return true;
         }
         // Hub primary while healthy.
         if (open.get() && socket != null && !isInboundStale()) {
@@ -509,6 +530,63 @@ public final class CwspWsClient {
         }
     }
 
+    /**
+     * Direct LAN delivery to the packet's addressees that have a verified
+     * lan-direct path. WHY: the hub used to be the only route while it was up, so two
+     * phones on the same Wi‑Fi/tethering still exchanged everything through the
+     * gateway. Only addressed, verified peers are dialled — never the whole pool
+     * (a packet for one peer must not leak to the others) and never wildcard traffic.
+     *
+     * @return true when every non-self addressee accepted the frame directly.
+     */
+    private boolean sendViaPeersToTargets(Map<String, Object> packet) {
+        if (packet == null) return false;
+        Object destObj = packet.get("destinations");
+        if (!(destObj instanceof List)) destObj = packet.get("nodes");
+        if (!(destObj instanceof List)) return false;
+        String self = Configure.readClientId(appContext);
+        List<String> targets = new ArrayList<>();
+        for (Object o : (List<?>) destObj) {
+            String id = o != null ? String.valueOf(o).trim() : "";
+            if (id.isEmpty() || "*".equals(id) || "all".equalsIgnoreCase(id) || "broadcast".equalsIgnoreCase(id)) {
+                return false;
+            }
+            if (self != null && (self.equalsIgnoreCase(id) || shortPeerId(self).equalsIgnoreCase(shortPeerId(id)))) {
+                continue;
+            }
+            if (!PathCapabilityMesh.isLanDirectKnownUp(id)) return false;
+            targets.add(id);
+        }
+        if (targets.isEmpty()) return false;
+        try {
+            String body = mapToJson(packet).toString();
+            boolean all = true;
+            for (String id : targets) {
+                boolean sent = false;
+                for (Map.Entry<String, WebSocket> e : peerSockets.entrySet()) {
+                    if (!shortPeerId(e.getKey()).equalsIgnoreCase(shortPeerId(id))) continue;
+                    WebSocket ws = e.getValue();
+                    if (ws == null) continue;
+                    try {
+                        if (ws.send(body)) sent = true;
+                    } catch (Exception ex) {
+                        closePeer(e.getKey());
+                    }
+                }
+                if (!sent) {
+                    // Not dialled yet: open it now and send once it is up (async, never
+                    // blocking the caller thread — see dialPeer). This frame still goes
+                    // out over the hub below, so nothing is lost while the link warms.
+                    dialPeer(id);
+                    all = false;
+                }
+            }
+            return all;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private void ensurePeersForPacket(Map<String, Object> packet) {
         List<String> targets = new ArrayList<>();
@@ -551,6 +629,36 @@ public final class CwspWsClient {
 
     private void warmPeerSockets() {
         ensurePeersForPacket(null);
+    }
+
+    /**
+     * Open (and keep) direct links to peers with a verified lan-direct path.
+     * Called by the path mesh after every probe round. Idempotent; dials run async.
+     */
+    public void warmLanDirectPeers(List<String> peerIds) {
+        if (!wantConnected.get() || peerIds == null || peerIds.isEmpty()) return;
+        final String self = Configure.readClientId(appContext);
+        final List<String> wanted = new ArrayList<>();
+        for (String id : peerIds) {
+            if (id == null || id.isEmpty()) continue;
+            if (self != null && shortPeerId(self).equalsIgnoreCase(shortPeerId(id))) continue;
+            wanted.add(id);
+        }
+        if (wanted.isEmpty()) return;
+        // WHY a worker thread, not bgHandler: dialPeer blocks up to 5 s per candidate
+        // (open latch). On bgHandler that stalled the hub ping/reconnect queue, and
+        // on a phone that already has many sockets the dial simply never got to run.
+        Thread worker = new Thread(() -> {
+            for (String id : wanted) {
+                if (!wantConnected.get()) return;
+                if (peerSockets.size() >= PEER_POOL_MAX) return;
+                if (peerSockets.containsKey(id)) continue;
+                Log.i(TAG, "peer-warm dial peerId=" + id + " pool=" + peerSockets.size());
+                dialPeer(id);
+            }
+        }, "cwsp-peer-warm");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private static String shortPeerId(String id) {
@@ -865,6 +973,15 @@ public final class CwspWsClient {
                 PathCapabilityMesh.scheduleRefresh("ws-open");
                 // Multi-hub: link the remaining candidates too (see hubMirrors).
                 connectMirrors(selectedHubBase);
+                // WHY: direct LAN exchange needs this phone's Control :8434 to be
+                // reachable BEFORE it sends anything. It used to start only when a
+                // file was offered (or with allowControlApi), so peers could never
+                // verify a lan-direct path to a phone that had not uploaded yet.
+                try {
+                    ControlApiServer.ensureListening(appContext);
+                } catch (Throwable t) {
+                    Log.w(TAG, "control :8434 not started (direct LAN paths stay down)", t);
+                }
             }
 
             @Override

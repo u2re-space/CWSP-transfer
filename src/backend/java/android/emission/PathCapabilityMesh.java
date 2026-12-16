@@ -301,6 +301,14 @@ public final class PathCapabilityMesh {
                     + " lanDirectDown=" + lanDirectDown
                     + " announce=" + canAnnounce);
 
+            // WHY: warm direct links to every verified lan-direct peer right away.
+            // They used to be dialled only when the hub was DOWN, so two phones on the
+            // same Wi‑Fi/tethering kept exchanging through the gateway even though a
+            // direct path was known and probed.
+            if (ws != null) {
+                ws.warmLanDirectPeers(lanDirectOk);
+            }
+
             Map<String, Object> packet = buildAnnouncePacket(app, localId, paths);
             if (canAnnounce) {
                 boolean sent = ws.send(packet);
