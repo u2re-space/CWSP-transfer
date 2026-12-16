@@ -172,8 +172,24 @@ export function createPromptTransport(): PromptTransport {
             // COMPAT: control RPC returns `prompt` (canonical) and `state` (legacy);
             // older flat shapes put `kind` at the top level.
             const state = data?.state ?? data?.prompt ?? (data?.kind ? (data as PromptState) : null);
+            const current = await auth();
+            // WHY: the hub inlines a preview only when it is small (~90 KiB); screenshots
+            // are larger, so hasImage=true arrived with an empty imageThumbDataUrl and the
+            // UI said "Image preview unavailable". Fall back to the control route that
+            // serves the materialized preview file for the CURRENT prompt (key in query:
+            // <img> cannot send X-API-Key). Nothing is appended when inline is present.
+            let enriched = state && state.kind != null ? state : null;
+            if (enriched && enriched.hasImage && !String(enriched.imageThumbDataUrl ?? "").trim()) {
+                const id = String(enriched.id ?? "").trim();
+                if (id) {
+                    enriched = {
+                        ...enriched,
+                        imageThumbDataUrl: `http://127.0.0.1:${current.port}/service/clipboard-prompt/image?id=${encodeURIComponent(id)}&key=${encodeURIComponent(current.key)}`
+                    };
+                }
+            }
             return {
-                state: state && state.kind != null ? state : null,
+                state: enriched,
                 hostRunning: data?.hostRunning === true
             };
         },

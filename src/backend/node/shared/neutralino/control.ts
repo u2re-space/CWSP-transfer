@@ -1098,6 +1098,64 @@ export async function createNeutralinoControlServer(
                 return;
             }
 
+            // WHY popup images arrive as a URL, not an inline data URL: the hub only
+            // inlines a preview under an inline budget (~90 KiB); phone screenshots
+            // exceed it, so hasImage=true came with an empty imageThumbDataUrl and the
+            // popup showed "Image preview unavailable" almost always. The preview file
+            // is already materialized under .tmp/clipboard-prompt — serve that instead.
+            if (pathName === "/service/clipboard-prompt/image" && (req.method === "GET" || req.method === "HEAD")) {
+                const qKey = String(url.searchParams.get("key") || "").trim();
+                const headerOk = checkKey(key, req.headers["x-api-key"]);
+                if (!headerOk && !checkKey(key, qKey)) {
+                    replyJson(401, { error: "Unauthorized" });
+                    return;
+                }
+                const wantId = String(url.searchParams.get("id") || "").trim();
+                let state: Record<string, unknown> | null = null;
+                try {
+                    state = (await options.onClipboardPromptGet?.()) ?? null;
+                } catch {
+                    state = null;
+                }
+                if (!state) {
+                    replyJson(404, { error: "no prompt" });
+                    return;
+                }
+                // INVARIANT: serve only the prompt currently shown — never an arbitrary path.
+                if (wantId && String(state.id || "") !== wantId) {
+                    replyJson(404, { error: "prompt changed" });
+                    return;
+                }
+                const thumbPath = String(state.imageThumbPath || "").trim();
+                if (!thumbPath) {
+                    replyJson(404, { error: "image preview unavailable" });
+                    return;
+                }
+                try {
+                    const { createReadStream } = await import("node:fs");
+                    const { stat } = await import("node:fs/promises");
+                    const info = await stat(thumbPath);
+                    if (!info.isFile() || info.size === 0) {
+                        replyJson(404, { error: "image preview missing" });
+                        return;
+                    }
+                    const mime = String(state.assetMimeType || "image/png").trim() || "image/png";
+                    res.writeHead(200, {
+                        "Content-Type": mime,
+                        "Content-Length": String(info.size),
+                        "Cache-Control": "no-store"
+                    });
+                    if (req.method === "HEAD") {
+                        res.end();
+                        return;
+                    }
+                    createReadStream(thumbPath).pipe(res);
+                    return;
+                } catch {
+                    replyJson(404, { error: "image preview missing" });
+                    return;
+                }
+            }
             const auth = await authorizeRequest(req);
             if (!auth.ok) {
                 replyJson(401, { error: "Unauthorized" }, Boolean(auth.denyCors));

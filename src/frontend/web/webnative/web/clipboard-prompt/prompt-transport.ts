@@ -126,6 +126,26 @@ export function createPromptTransport(): PromptTransport {
         // tells the user nothing (e.g. no DST configured for a files send).
         throw new Error(await readErrorMessage(response));
     };
+    const auth2 = () => auth();
+    /**
+     * WHY: the hub inlines a preview only when it is small (~90 KiB); screenshots are
+     * larger, so hasImage=true arrived with an empty imageThumbDataUrl and the UI said
+     * "Image preview unavailable". Fall back to the control route that serves the
+     * materialized preview file for the CURRENT prompt (key in query: <img> cannot
+     * send X-API-Key). Nothing is appended when the inline data URL is present.
+     */
+    const withPreviewUrl = (state: PromptState | null): PromptState | null => {
+        if (!state || !state.hasImage) return state;
+        if (String(state.imageThumbDataUrl ?? "").trim()) return state;
+        const id = String(state.id ?? "").trim();
+        if (!id) return state;
+        const current = auth2();
+        const base = controlBase(current);
+        return {
+            ...state,
+            imageThumbDataUrl: `${base}/service/clipboard-prompt/image?id=${encodeURIComponent(id)}&key=${encodeURIComponent(current.key)}`
+        };
+    };
 
     return {
         async fetchState() {
@@ -141,7 +161,7 @@ export function createPromptTransport(): PromptTransport {
             // older flat shapes put `kind` at the top level.
             const state = data?.state ?? data?.prompt ?? (data?.kind ? (data as PromptState) : null);
             return {
-                state: state && state.kind != null ? state : null,
+                state: state && state.kind != null ? withPreviewUrl(state) : null,
                 hostRunning: data?.hostRunning === true
             };
         },
@@ -179,7 +199,8 @@ export function createPromptTransport(): PromptTransport {
             const bind = (name: PromptEventName): void => {
                 source?.addEventListener(name, (event) => {
                     try {
-                        onEvent(name, JSON.parse((event as MessageEvent).data));
+                        const payload = JSON.parse((event as MessageEvent).data);
+                        onEvent(name, name === "prompt" ? withPreviewUrl(payload as PromptState) : payload);
                     } catch {
                         /* malformed frame must not kill the stream */
                     }
