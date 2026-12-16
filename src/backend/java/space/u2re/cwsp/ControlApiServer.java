@@ -242,6 +242,13 @@ public final class ControlApiServer implements AutoCloseable {
             }
 
             // --- pairing / discovery (no session) ---
+            // WHY /lna-probe: the cheap reachability oracle every fleet peer (and the
+            // Network tab) uses. The hub answers 204; without it here a phone that
+            // probed the desk/peer got 404 and treated the direct path as down.
+            if ("/lna-probe".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
+                writeResponse(out, 204, "", pnaHeaders(origin));
+                return;
+            }
             if ("/service/pair/hello".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
                 if (!corsAllows(origin) && !isLoopbackOrCapacitorOrigin(origin) && origin != null && !origin.isBlank()) {
                     writeResponse(out, 403, "{\"error\":\"Origin not allowed\"}", denyCorsHeaders());

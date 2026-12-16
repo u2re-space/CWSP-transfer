@@ -644,6 +644,21 @@ export async function createNeutralinoControlServer(
             const url = new URL(req.url ?? "/", `http://${host}`);
             const pathName = url.pathname;
 
+            // WHY /lna-probe FIRST and origin-agnostic: it is the cheap reachability
+            // oracle phones and the Network tab probe. It carries no data, so it must
+            // answer before the loopback-only web gate and before the origin allow-list
+            // — a phone probing the desk got 403 and marked the direct path down.
+            if (pathName === "/lna-probe" && (req.method === "GET" || req.method === "HEAD")) {
+                res.statusCode = 204;
+                if (origin) {
+                    res.setHeader("Access-Control-Allow-Origin", origin);
+                    res.setHeader("Vary", "Origin");
+                    res.setHeader("Access-Control-Allow-Private-Network", "true");
+                }
+                res.end();
+                return;
+            }
+
             // --- PWA static assets (loopback only, no desk key) ------------
             // WHY: a browser cannot send X-API-Key on a document request, so the page
             // itself is served without the key gate and the key is injected into the

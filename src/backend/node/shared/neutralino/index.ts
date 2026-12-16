@@ -264,7 +264,11 @@ export async function startNeutralinoBackend(
         try {
             controlAlias = await createNeutralinoControlServer({
                 ...controlShared,
-                host: "127.0.0.1",
+                // WHY: peers in the LAN probe this port for identity/hello and blob
+                // GETs; loopback-only made the desk look unreachable to every phone
+                // (`Failed to connect to 192.168.0.110:8434`), so direct LAN routing
+                // never engaged. Same auth gate as the primary control port.
+                host: "0.0.0.0",
                 port: NEUTRALINO_CONTROL_HUB_ALIAS_PORT,
                 strictPort: true
             });
