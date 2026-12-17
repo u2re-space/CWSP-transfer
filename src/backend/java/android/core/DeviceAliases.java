@@ -43,7 +43,6 @@ public final class DeviceAliases {
             { "L-110", "Desk", "desk,ultrabook,110" },
             { "L-111", "Laptop", "laptop,111" },
             { "L-196", "Phone", "phone,196" },
-            { "L-208", "Phone-208", "208" },
             { "L-210", "Phone-210", "210" },
             { "L-200", "Gateway", "gateway,hub,200" },
     };

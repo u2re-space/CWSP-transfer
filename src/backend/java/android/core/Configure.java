@@ -471,7 +471,7 @@ public class Configure {
     public static final String DESK_PEER_ID = "L-110";
 
     /** Fleet phone peers used when prefs collapsed to desk-only. */
-    public static final String[] FLEET_PHONE_PEERS = { "L-196", "L-208", "L-210" };
+    public static final String[] FLEET_PHONE_PEERS = { "L-196", "L-210" };
 
     public static boolean isDeskPeerId(String id) {
         if (id == null) return false;

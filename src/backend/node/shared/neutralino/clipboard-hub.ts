@@ -41,7 +41,7 @@
  *   2026-07-22f: echo check before lastInboundAt (repeat Cap paste); image wins
  *   over trailing text; preserve inbound ask across 1006; COMPAT what/action.
  *   2026-07-22g: Neu→Cap — outbound hold only after real apply (not echo); startPoll
- *   keeps preserved ask; default broadcast targets L-196/L-208/L-210.
+ *   keeps preserved ask; default broadcast targets L-196/L-210.
  *   2026-07-23: one-active-socket multi-hub failover with sticky diagnostics,
  *   plus peer Control dial ordering from verified mesh/registry endpoints.
  */
@@ -398,7 +398,7 @@ const DEFAULT_ECHO_MS = 12000;
 const OUTBOUND_HOLD_AFTER_INBOUND_MS = 8000;
 /** Triangle defaults when settings omit routeTarget — avoid `*` + stale inactive peers. */
 /** Fleet phones — include all Cap peers when settings omit clipboardBroadcastTargets. */
-const DEFAULT_BROADCAST_TARGETS = ["L-196", "L-208", "L-210"];
+const DEFAULT_BROADCAST_TARGETS = ["L-196", "L-210"];
 const DEFAULT_HUB = "https://192.168.0.200:8434/";
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -2039,7 +2039,7 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
             targets = listLanDirectUpPeerIds(cache).filter((id) => !peerIdsEqual(id, localId));
             if (!targets.length) {
                 // Cold mesh: try fleet short ids.
-                targets = ["L-196", "L-208", "L-210"].filter((id) => !peerIdsEqual(id, localId));
+                targets = ["L-196", "L-210"].filter((id) => !peerIdsEqual(id, localId));
             }
         } else {
             targets = dests.filter((id) => id !== "*" && !peerIdsEqual(id, localId));

@@ -899,6 +899,23 @@ function main() {
             dryRun: args.dryRun
         });
     }
+    if (args.runtime === "pwa" && args.target === "110" && !args.dryRun) {
+        // WHY: the desk PWA backend is a user-session node; a deploy kills the
+        // process tree and rsync replaces files, so the operator used to be left
+        // with a dead server until they remembered to start it again. Install an
+        // at-logon task (survives reboot) and start it right after the sync.
+        const sshTarget = `${spec.user}@${spec.host}`;
+        const scriptPath = "C:\\U2RE\\cwsp-pwa\\start-pwa.cmd";
+        const taskCmd =
+            `schtasks /Create /TN "CWSP PWA backend" /TR "${scriptPath}" /SC ONLOGON /RL HIGHEST /F >nul 2>&1 & ` +
+            `schtasks /Run /TN "CWSP PWA backend" >nul 2>&1 & echo started`;
+        const start = spawnSync("ssh", ["-o", "BatchMode=yes", sshTarget, taskCmd], {
+            stdio: "inherit"
+        });
+        if (start.status !== 0) {
+            console.warn("[deploy] PWA autostart task failed (server may need manual start)");
+        }
+    }
     console.log(`[deploy] OK ${spec.label}`);
 }
 

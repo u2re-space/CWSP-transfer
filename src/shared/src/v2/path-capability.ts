@@ -295,7 +295,6 @@ export function peerIdFromLanHost(host: string): string | null {
     if (!h) return null;
     if (h === "192.168.0.110") return "L-110";
     if (h === "192.168.0.196") return "L-196";
-    if (h === "192.168.0.208") return "L-208";
     if (h === "192.168.0.210") return "L-210";
     if (h === "192.168.0.200") return "L-200";
     if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return `L-${h}`;
@@ -392,7 +391,7 @@ export function filterCandidatesByCapability(
 export const orderCandidatesByCapability = filterCandidatesByCapability;
 
 /** Default fleet peer ids for home mesh probing. */
-export const FLEET_PATH_PEER_IDS = ["L-110", "L-196", "L-208", "L-210"] as const;
+export const FLEET_PATH_PEER_IDS = ["L-110", "L-196", "L-210"] as const;
 
 /** Max announced endpoints kept per peer — bounds probe/dial work on hostile input. */
 export const MAX_PEER_ENDPOINTS_PER_PEER = 8;

@@ -64,7 +64,7 @@ public final class PathCapabilityMesh {
     private static final String PEER_ENDPOINT_PREFS = "cwsp_path_capability";
     private static final String PEER_ENDPOINTS_KEY = "cwsp_peer_endpoints_v1";
     private static final String[] FLEET_PEERS = {
-            "L-110", "L-196", "L-208", "L-210"
+            "L-110", "L-196", "L-210"
     };
 
     /** Hub-mediated address exchange (mirrors cwsp-shared NETWORK_WHAT_PEER_REGISTRY). */
@@ -546,7 +546,6 @@ public final class PathCapabilityMesh {
         String h = host.toLowerCase(Locale.US);
         if ("192.168.0.110".equals(h)) return "L-110";
         if ("192.168.0.196".equals(h)) return "L-196";
-        if ("192.168.0.208".equals(h)) return "L-208";
         if ("192.168.0.210".equals(h)) return "L-210";
         if ("192.168.0.200".equals(h)) return "L-200";
         if (h.matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$")) return "L-" + h;

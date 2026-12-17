@@ -501,7 +501,7 @@ function mergeDestinationLists(...lists: Array<string[] | undefined>): string[] 
  * INVARIANT: never returns empty when L-110 is a valid peer id.
  */
 /** Fleet peers for Cap↔Cap when prefs are empty / wildcard-only / desk-only. */
-const CAP_FLEET_PEERS = ["L-110", "L-196", "L-208", "L-210"] as const;
+const CAP_FLEET_PEERS = ["L-110", "L-196", "L-210"] as const;
 
 /**
  * WHY: OkHttp WS send rejects >16MiB frames. Base64 ≈ 4/3 size + JSON envelope.

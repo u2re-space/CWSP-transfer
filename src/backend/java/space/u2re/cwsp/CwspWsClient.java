@@ -613,7 +613,6 @@ public final class CwspWsClient {
                 targets = new ArrayList<>();
                 targets.add("L-110");
                 targets.add("L-196");
-                targets.add("L-208");
                 targets.add("L-210");
             }
         }

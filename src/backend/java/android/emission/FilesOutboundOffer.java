@@ -94,6 +94,8 @@ import space.u2re.cwsp.CwspWsClient;
  */
 public final class FilesOutboundOffer {
     private static final String TAG = "emission.FilesOutboundOffer";
+    /** Files above this size skip the synchronous gateway mirror (P2P/LAN only). */
+    private static final long GATEWAY_SYNC_MIRROR_MAX_BYTES = 64L * 1024L * 1024L;
     /** Mirror cwsp-shared SMALL_FILE_MAX — above this use HTTP putBlob URL. */
     private static final long SMALL_FILE_MAX = 500L * 1024L;
     /** Do not base64 across WS above this — always putBlob. */
@@ -1413,16 +1415,27 @@ public final class FilesOutboundOffer {
         final boolean lanOnlyDests = allDestinationsAreLanPeers(dest);
         // WHY verified, not "LAN-looking": a LAN-looking peer may be on LTE, so the
         // mirror used to be unconditional. The path mesh probes lan-direct every
-        // ~45 s; when EVERY destination has a verified direct path the bytes travel
-        // peer-to-peer and uploading a second copy to the gateway is pure waste
-        // (bandwidth ×2, gateway disk). Any unverified destination keeps the mirror.
-        final boolean verifiedLanDirectDests = allDestinationsLanDirectVerified(dest);
+        // ~45 s; when every REACHABLE destination has a verified direct path the bytes
+        // travel peer-to-peer and uploading a second copy to the gateway is pure
+        // waste (bandwidth ×2, gateway disk). An OFFLINE destination must not hold
+        // up that direct transfer: the desk being switched off used to force every
+        // phone-to-phone offer through a 100 s gateway mirror (which then 413'd).
+        final boolean verifiedLanDirectDests =
+                allDestinationsLanDirectVerified(dest) || reachableDestinationsLanDirectVerified(dest);
         if (verifiedLanDirectDests) {
             Log.i(TAG, "offer destinations verified lan-direct — skip gateway mirror dests=" + dest);
             resolvedGatewayBase = null;
         } else if (lanOnlyDests) {
             Log.i(TAG, "offer LAN-looking destinations — best-effort gateway mirror dests=" + dest
                     + " (lan-direct not verified for all)");
+        }
+        // WHY size cap: a multi-hundred-MB file mirrored synchronously blocked the
+        // offer itself for minutes and the hub rejected it with 413; peers on the
+        // same LAN already pull directly. Larger files stay P2P-only for LAN peers.
+        if (resolvedGatewayBase != null && totalStagedBytes(staged) > GATEWAY_SYNC_MIRROR_MAX_BYTES) {
+            Log.i(TAG, "offer exceeds gateway sync mirror cap — keeping direct URLs size="
+                    + totalStagedBytes(staged) + " cap=" + GATEWAY_SYNC_MIRROR_MAX_BYTES);
+            resolvedGatewayBase = null;
         }
         final String gatewayBase = resolvedGatewayBase;
         try {
@@ -1816,6 +1829,34 @@ public final class FilesOutboundOffer {
         return any;
     }
 
+    /** Why: skip the gateway mirror when every destination that is online has a
+     *  verified lan-direct path; offline peers cannot fetch anything anyway. */
+    static boolean reachableDestinationsLanDirectVerified(List<String> destinations) {
+        if (destinations == null || destinations.isEmpty()) return false;
+        boolean anyOnline = false;
+        for (String raw : destinations) {
+            if (raw == null) continue;
+            String d = raw.trim();
+            if (d.isEmpty()) continue;
+            if ("*".equals(d) || "all".equalsIgnoreCase(d) || "broadcast".equalsIgnoreCase(d)) return false;
+            if (PathCapabilityMesh.isLanDirectKnownDown(d)) continue; // offline: ignore
+            anyOnline = true;
+            if (!PathCapabilityMesh.isLanDirectKnownUp(d)) return false;
+        }
+        return anyOnline;
+    }
+
+    /** Total staged bytes across batches (gateway sync mirror cap). */
+    private static long totalStagedBytes(FilesIngress.StageResult staged) {
+        long total = 0L;
+        if (staged != null && staged.files != null) {
+            for (FilesIngress.StagedFile f : staged.files) {
+                if (f != null && f.size > 0) total += f.size;
+            }
+        }
+        return total;
+    }
+
     /**
      * True when every destination currently has a VERIFIED lan-direct path
      * (probed by {@link PathCapabilityMesh} within its freshness window).
@@ -1843,7 +1884,7 @@ public final class FilesOutboundOffer {
         String d = dest.trim();
         // Short fleet aliases used on desk / phones.
         if ("L-110".equalsIgnoreCase(d) || "L-196".equalsIgnoreCase(d)
-                || "L-208".equalsIgnoreCase(d) || "L-210".equalsIgnoreCase(d)) {
+                || "L-210".equalsIgnoreCase(d)) {
             return true;
         }
         String host = d;

@@ -28,7 +28,6 @@ export const FLEET_DEVICE_DEFAULTS: readonly DeviceAliasRecord[] = [
     { id: "L-110", label: "Desk", aliases: ["desk", "ultrabook", "110"] },
     { id: "L-111", label: "Laptop", aliases: ["laptop", "111"] },
     { id: "L-196", label: "Phone", aliases: ["phone", "196"] },
-    { id: "L-208", label: "Phone-208", aliases: ["208"] },
     { id: "L-210", label: "Phone-210", aliases: ["210"] },
     { id: "L-200", label: "Gateway", aliases: ["gateway", "hub", "200"] },
 ];
