@@ -541,7 +541,8 @@ export function startPathCapabilityMesh(options: PathCapabilityMeshOptions): Pat
                         sender: localId,
                         uuid: randomUUID(),
                         timestamp: Date.now(),
-                        peerIds: peerList,
+                        // An already-known-only query cannot discover a new peer ID.
+                        peerIds: ["*"],
                     });
                     await options.sendPacket(ask as unknown as Record<string, unknown>);
                 }

@@ -315,7 +315,9 @@ public final class PathCapabilityMesh {
                 Log.i(TAG, "announce sent=" + sent + " paths=" + paths.size());
                 if (sent) {
                     // Hub-mediated exchange: ask which origins other peers announced.
-                    ws.send(buildPeerRegistryAsk(localId, peerList));
+                    // Ask for all connected peers: restricting the registry to the
+                    // probe list makes discovering a previously unknown ID impossible.
+                    ws.send(buildPeerRegistryAsk(localId, Collections.singletonList("*")));
                 }
             } else {
                 // WHY: with no hub socket a paired phone can still learn our

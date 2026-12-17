@@ -325,17 +325,8 @@ public class CwspBridgeService extends Service {
             Log.w(TAG, "requestReconnect failed", e);
         }
 
-        if (sharedWs != null && !paused) {
-            try {
-                // WHY: always soft-replace so endpoint/token patches take effect on an open socket.
-                sharedWs.reconnectNow();
-                if (!sharedWs.waitUntilConnected(5000L)) {
-                    Log.w(TAG, "WS not connected — reconnect still pending");
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "requestReconnect connect failed", e);
-            }
-        }
+        // ACTION_RESTART is handled by onStartCommand and reconnectNow schedules
+        // work on the WS thread. Never wait here: callers include Activity.onCreate.
     }
 
     /** Start / resume FGS transports from notification or plugin. */
