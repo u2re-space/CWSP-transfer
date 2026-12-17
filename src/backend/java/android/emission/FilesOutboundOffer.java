@@ -1416,7 +1416,7 @@ public final class FilesOutboundOffer {
         // ~45 s; when EVERY destination has a verified direct path the bytes travel
         // peer-to-peer and uploading a second copy to the gateway is pure waste
         // (bandwidth ×2, gateway disk). Any unverified destination keeps the mirror.
-        final boolean verifiedLanDirectDests = lanOnlyDests && allDestinationsLanDirectVerified(dest);
+        final boolean verifiedLanDirectDests = allDestinationsLanDirectVerified(dest);
         if (verifiedLanDirectDests) {
             Log.i(TAG, "offer destinations verified lan-direct — skip gateway mirror dests=" + dest);
             resolvedGatewayBase = null;

@@ -5,6 +5,7 @@ import { connect as createTcpConnection, type Socket as NetSocket } from "node:n
 
 import config from "../../config/config.ts";
 import { loadUserSettings } from "../../lib/users.ts";
+import { isValidRelayIdentity } from "./fleet-auth.ts";
 import { isBroadcast, normalizeSocketFrame } from "../stack/messages.ts";
 import { inferNetworkSurface } from "../stack/topology.ts";
 import { pickEnvBoolLegacy, pickEnvStringLegacy } from "../../lib/env.ts";
@@ -805,61 +806,26 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
     };
     server.on("upgrade", upgradeHandler);
 
-    const isPolicyKnownClient = (userId: string, userKey: string): boolean => {
-        const normalizedUserId = normalizeSocketPeer(userId);
-        const normalizedUserKey = String(userKey || "").trim().toLowerCase();
-        if (!normalizedUserId || !normalizedUserKey) return false;
-        const endpointIds = (config as any)?.endpointIDs;
-        if (!endpointIds || typeof endpointIds !== "object") return false;
-
-        const userAliases = new Set(expandClientAlias(normalizedUserId));
-        for (const [policyIdRaw, policyRaw] of Object.entries(endpointIds)) {
-            const policy = (policyRaw || {}) as Record<string, any>;
-            const policyId = String(policyIdRaw || "").trim().toLowerCase();
-            if (!policyId) continue;
-
-            const policyAliases = new Set<string>(expandClientAlias(policyId));
-            const policyOrigins = Array.isArray(policy.origins) ? policy.origins : [];
-            for (const origin of policyOrigins) {
-                for (const originAlias of expandClientAlias(String(origin || ""))) {
-                    policyAliases.add(originAlias);
-                    policyAliases.add(`l-${originAlias}`);
-                    policyAliases.add(`h-${originAlias}`);
-                    policyAliases.add(`p-${originAlias}`);
-                }
-            }
-
-            const policyTokens = Array.isArray(policy.tokens) ? policy.tokens : [];
-            const normalizedTokens = policyTokens.map((token: unknown) => String(token || "").trim().toLowerCase()).filter(Boolean);
-            const wildcardToken = normalizedTokens.includes("*");
-            const tokenMatches = wildcardToken || normalizedTokens.includes(normalizedUserKey) || normalizedTokens.length === 0;
-
-            let aliasMatch = false;
-            for (const userAlias of userAliases) {
-                if (policyAliases.has(userAlias)) {
-                    aliasMatch = true;
-                    break;
-                }
-            }
-            if (aliasMatch && tokenMatches) return true;
-        }
-        return false;
-    };
-
-    const verify = async (userId?: string, userKey?: string) => {
-        if (!userId || !userKey) return null;
+    /**
+     * The gateway is an open relay keyed by device ID (operator policy 2026-12-17):
+     * it does not need to know per-device tokens. Any non-empty, well-formed ID is
+     * accepted; well-known clients are still recorded for policy routing, but lack
+     * of a registry entry must never reject a new device.
+     * SECURITY: identity is self-asserted — anyone claiming a device ID can receive
+     * its addressed traffic (payloads are plain JSON). If per-device proof is needed
+     * later, it belongs in an end-to-end layer, not in a fleet token on the hub.
+     */
+    const verify = async (userId?: string, _userKey?: string) => {
+        if (!isValidRelayIdentity(userId)) return null;
         try {
-            const settings = await loadUserSettings(userId, userKey);
+            const settings = await loadUserSettings(String(userId), String(_userKey || ""));
             if (settings) return settings;
         } catch {
-            // fall through to endpoint policy tokens (ecosystem token)
+            /* unknown device or missing key: still a valid relay identity */
         }
-        // WHY: fleet phones authenticate with shared ecosystem token in endpointIDs.tokens,
-        // not the local users.json store. loadUserSettings throws "Invalid credentials" for them.
-        if (isPolicyKnownClient(userId, userKey)) {
-            return {} as any;
-        }
-        return null;
+        // Unknown IDs get a bare settings object so the rest of the connection path
+        // (roles, connection type, routing) behaves exactly like for a known device.
+        return {} as any;
     };
 
     const closeAllTcpSessions = (socket: WebSocket) => {
@@ -1105,18 +1071,12 @@ export const createWsServer = (app: FastifyInstance): WsHub => {
         const settings = await verify(userId, userKey);
         const requestedLabel = (params.get("label") || params.get("name") || params.get("clientId") || "").trim();
         const requestedPeerId = normalizeSocketPeer(params.get("clientId") || params.get("peerId") || requestedLabel || deviceId);
-        if (!settings || !userId || !userKey) {
+        // Open relay: identity is the device ID; a token is optional and never required.
+        if (!settings || !userId) {
             console.warn(
-                `[ws] Invalid credentials userId=${userId || "-"} hasKey=${Boolean(userKey)} keyAliases=${[
-                    params.get("userKey") ? "userKey" : "",
-                    params.get("token") ? "token" : "",
-                    params.get("accessToken") ? "accessToken" : "",
-                    params.get("ecosystemToken") ? "ecosystemToken" : ""
-                ]
-                    .filter(Boolean)
-                    .join(",") || "none"}`
+                `[ws] Invalid identity userId=${userId || "-"} hasKey=${Boolean(userKey)}`
             );
-            ws.close(4001, "Invalid credentials");
+            ws.close(4001, "Invalid identity");
             return;
         }
         if (isReverse && !deviceId) {

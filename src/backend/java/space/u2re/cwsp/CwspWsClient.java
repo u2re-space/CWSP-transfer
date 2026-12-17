@@ -515,7 +515,9 @@ public final class CwspWsClient {
         try {
             String body = mapToJson(packet).toString();
             boolean any = false;
+            String self = Configure.readClientId(appContext);
             for (Map.Entry<String, WebSocket> e : peerSockets.entrySet()) {
+                if (!PeerRouting.accepts(packet, e.getKey(), self)) continue;
                 WebSocket ws = e.getValue();
                 if (ws == null) continue;
                 try {
@@ -819,10 +821,8 @@ public final class CwspWsClient {
     }
 
     private boolean sendClipboardPacket(Map<String, Object> payload, String clientId) {
-        // WHY: phone-only prefs (L-196;L-210) made Android↔Android work but skipped desk.
-        // INVARIANT: non-wildcard clipboard fan-out always includes L-110.
-        List<String> destinations = ensureDeskInDestinations(
-                Configure.readClipboardDestinations(appContext));
+        // Use exactly the configured recipients; discovery and routing accept arbitrary IDs.
+        List<String> destinations = Configure.readClipboardDestinations(appContext);
         int assetB64 = 0;
         if (payload != null && payload.containsKey("asset")) {
             Object a = payload.get("asset");
@@ -852,37 +852,6 @@ public final class CwspWsClient {
         packet.put("flags", flags);
         packet.put("payload", payload);
         return send(packet);
-    }
-
-    /** Prepend desk peer when missing; leave {@code *} alone. */
-    private static List<String> ensureDeskInDestinations(List<String> raw) {
-        List<String> dests = raw != null ? raw : new ArrayList<>();
-        try {
-            return Configure.ensureDeskPeerInDestinations(dests);
-        } catch (Throwable ignored) {
-            /* older Configure without helper — inline below */
-        }
-        if (dests.isEmpty()) {
-            List<String> out = new ArrayList<>(1);
-            out.add("L-110");
-            return out;
-        }
-        if (dests.size() == 1 && "*".equals(dests.get(0))) return dests;
-        for (String d : dests) {
-            if (d == null) continue;
-            String t = d.trim();
-            if ("L-110".equalsIgnoreCase(t) || "L-192.168.0.110".equalsIgnoreCase(t)) {
-                return dests;
-            }
-            // Short/full collapse: L-110 / L-192.168.0.110
-            if (t.matches("(?i)L-192\\.168\\.0\\.110") || t.equalsIgnoreCase("110")) {
-                return dests;
-            }
-        }
-        List<String> out = new ArrayList<>(dests.size() + 1);
-        out.add("L-110");
-        out.addAll(dests);
-        return out;
     }
 
     private void connectNow() {

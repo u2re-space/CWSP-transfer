@@ -92,9 +92,9 @@ public class Configure {
         SharedPreferences.Editor ed = prefs.edit();
         if (origin != null && !origin.isEmpty()) ed.putString("endpointOrigin", origin);
         if (clientId != null && !clientId.isEmpty()) ed.putString("clientId", clientId);
-        // WHY: phone-only lists (L-196;L-210) made Android↔Android work but blocked Win images.
-        if (routeTarget != null) ed.putString("routeTarget", ensureDeskPeerInCsv(routeTarget));
-        if (shareDest != null) ed.putString("shareDestinations", ensureDeskPeerInCsv(shareDest));
+        // Explicit destinations are authoritative; do not silently add other peers.
+        if (routeTarget != null) ed.putString("routeTarget", routeTarget);
+        if (shareDest != null) ed.putString("shareDestinations", shareDest);
         // WHY: MainActivity reads this on LAUNCHER start — default true when unset.
         if (shell != null && shell.containsKey("bridgeDaemonEnabled")) {
             ed.putBoolean("bridgeDaemonEnabled", asTruthy(shell.get("bridgeDaemonEnabled"), true));
@@ -454,9 +454,7 @@ public class Configure {
 
     /**
      * Clipboard / probe destinations: share list → routeTarget → {@code *}.
-     * INVARIANT: non-wildcard lists always include desk peer {@code L-110}.
-     * WHY (Decision A): if prefs collapsed to desk-only, expand to fleet phones so
-     * Android↔Android still has a peer without requiring Neutralino UI settings.
+     * Explicit destinations are returned unchanged, including unknown peer IDs.
      */
     public static List<String> readClipboardDestinations(Context context) {
         List<String> fromShare = splitIds(readShareDestinations(context));
@@ -466,21 +464,7 @@ public class Configure {
             star.add("*");
             return star;
         }
-        List<String> ensured = ensureDeskPeerInDestinations(base);
-        ensured = ensureFleetPhonesWhenDeskOnly(ensured);
-        // Persist one-shot migration so ShareTarget / WS keep desk without waiting for Settings save.
-        if (context != null && !joinIds(ensured).equals(joinIds(base))) {
-            String csv = joinIds(ensured);
-            SharedPreferences prefs = context.getApplicationContext()
-                    .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-            SharedPreferences.Editor ed = prefs.edit();
-            ed.putString("shareDestinations", csv);
-            if (fromShare.isEmpty()) {
-                ed.putString("routeTarget", csv);
-            }
-            ed.apply();
-        }
-        return ensured;
+        return base;
     }
 
     /** Desk Neutralino / CWSP endpoint peer id (short fleet form). */
