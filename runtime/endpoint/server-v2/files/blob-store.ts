@@ -633,6 +633,17 @@ let sharedFilesBlobStore: FilesBlobStore | undefined;
 export function getSharedFilesBlobStore(): FilesBlobStore {
     if (!sharedFilesBlobStore) {
         sharedFilesBlobStore = createFilesBlobStore();
+        // WHY: sweep() existed but nothing ever called it, so expired transfer
+        // blobs accumulated forever (7.4 GB on the main hub). One sweep per TTL
+        // keeps the store bounded; errors are swallowed inside sweep().
+        const sweepMs = Math.max(
+            60_000,
+            Number(process.env.CWS_FILES_BLOB_SWEEP_MS || "") || 5 * 60 * 1000
+        );
+        const timer = setInterval(() => {
+            void sharedFilesBlobStore?.sweep().catch(() => undefined);
+        }, sweepMs);
+        timer.unref?.();
     }
     return sharedFilesBlobStore;
 }

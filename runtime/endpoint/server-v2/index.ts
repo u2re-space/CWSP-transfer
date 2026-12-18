@@ -16,6 +16,7 @@ import { resolveServerV2WireIdentity } from "./protocol/socket/client-contract.t
 import { ServerV2SocketRuntime } from "./protocol/socket/runtime.ts";
 import { hubLinkOrigins, parseHubLinkTargets, startHubLinks, type HubLinkHub } from "./protocol/socket/hub-link.ts";
 import { loadHttpsOptions } from "./utils/certificate.ts";
+import { getSharedFilesBlobStore } from "./files/blob-store.ts";
 import { listenHttpsWithHttpUpgrade } from "./protocol/http/https-upgrade.ts";
 
 type ServerV2StartOptions = {
@@ -87,6 +88,10 @@ const buildRuntimeContext = (engine: ReturnType<typeof createServerV2Engine>, cl
 
 export const createServerV2Runtime = async (options: ServerV2StartOptions = {}) => {
     const bootstrap = applyServerV2Bootstrap(options);
+    // Eagerly create the shared files blob store so its TTL sweep timer starts
+    // with the server (it is otherwise lazy and expired blobs pile up until the
+    // first offer arrives).
+    getSharedFilesBlobStore();
     const engine = createServerV2Engine();
     const http = createServerV2Http();
     const clipboard = createClipboardAccess();
