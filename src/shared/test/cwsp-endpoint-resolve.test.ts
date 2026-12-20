@@ -49,6 +49,15 @@ test("migrateLegacyCwspPublicPort repairs corrupted https::8434 segment", () => 
     assert.equal(migrateLegacyCwspPublicPort("https:"), "");
 });
 
+test("migrateLegacyCwspPublicPort forces https for plain http on the TLS port 8434", () => {
+    assert.equal(
+        migrateLegacyCwspPublicPort(
+            "https://192.168.0.200:8434/;https://5.42.97.204:8434/;http://45.147.121.152:8434/",
+        ),
+        "https://192.168.0.200:8434;https://5.42.97.204:8434;https://45.147.121.152:8434",
+    );
+});
+
 test("parseConnectHostInput does not eat second URL via slash split", () => {
     const parsed = parseConnectHostInput(
         "https://192.168.0.200:8434;https://45.147.121.152:8434",

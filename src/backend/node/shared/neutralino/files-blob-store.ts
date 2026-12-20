@@ -377,29 +377,43 @@ export function resolveConfiguredWanGatewayHttpsBase(extras: unknown[] = []): st
         ),
         ...extras.map((x) => String(x || "").trim()),
     ];
+    let firstPublic = "";
     for (const raw of preferred) {
-        const base = httpsBaseOf(raw);
-        const host = hostOfBase(base);
-        if (!base || !host) continue;
-        if (host === FLEET_LAN_HOST) continue;
-        return base;
+        // WHY walk every segment: settings can hold a multi-hub list where a DEAD
+        // public relay (e.g. VDS) comes before the live fleet WAN gateway. Taking
+        // the first segment pinned every mirror to that dead relay.
+        const parts = String(raw || "").split(/[,;\s]+/).map((p) => p.trim()).filter(Boolean);
+        for (const part of parts) {
+            const base = httpsBaseOf(part);
+            const host = hostOfBase(base);
+            if (!base || !host) continue;
+            if (host === FLEET_LAN_HOST) continue;
+            if (host === FLEET_WAN_HOST_FALLBACK) return base;
+            if (!firstPublic) firstPublic = base;
+        }
     }
-    return `https://${FLEET_WAN_HOST_FALLBACK}:8434`;
+    return firstPublic || `https://${FLEET_WAN_HOST_FALLBACK}:8434`;
 }
 
 export function resolveConfiguredWanGatewayHost(extras: unknown[] = []): string {
     return hostOfBase(resolveConfiguredWanGatewayHttpsBase(extras)) || FLEET_WAN_HOST_FALLBACK;
 }
 
-/** True when base looks like the CWSP coordinator (LAN .200 or configured/fallback WAN). */
+/** True when base looks like the CWSP coordinator (LAN .200 or any public relay). */
 export function isGatewayFilesBase(base: string): boolean {
     const b = String(base || "").toLowerCase();
     if (!b) return false;
     if (b.includes("192.168.0.200") || b.includes("l-192.168.0.200") || b.includes("l-200")) {
         return true;
     }
+    // WHY not only the configured WAN host: a failover relay listed in settings
+    // (another public IP) is still a valid coordinator blob store; mirror NAT
+    // failover must be able to try it when the primary is down.
+    const host = hostOfBase(httpsBaseOf(base));
+    if (!host) return false;
     const wan = resolveConfiguredWanGatewayHost().toLowerCase();
-    return Boolean(wan) && b.includes(wan);
+    if (Boolean(wan) && host === wan) return true;
+    return !isPrivateLanHost(host);
 }
 
 /**

@@ -1545,7 +1545,32 @@ public final class CwspWsClient {
      */
     private void maybeAdvanceHubAfterFailure(int failedIndex, String failedHub, String reason) {
         if (preferPublicHubsOnly() && failedHub != null && !isPrivateHubUrl(failedHub)) {
-            // Sticky public reconnect — rotating to .200 only burns timeouts on LTE.
+            // WHY: a PUBLIC hub may itself be down (a VDS/relay outage). "Sticky public"
+            // used to retry the same dead public hub forever, so with one public hub
+            // dead every WAN device stalled even though another public hub (or the LAN
+            // gateway over VPN) was alive. Rotate to the NEXT public candidate; only
+            // stay put when there is a single public candidate and no alternative.
+            List<String> candidates = hubCandidates;
+            int n = candidates == null ? 0 : candidates.size();
+            int nextPublic = -1;
+            for (int i = 1; i <= n; i++) {
+                int idx = (Math.max(0, failedIndex) + i) % n;
+                if (!isPrivateHubUrl(candidates.get(idx))) {
+                    nextPublic = idx;
+                    break;
+                }
+            }
+            if (nextPublic >= 0 && nextPublic != failedIndex) {
+                hubCandidateIndex = nextPublic;
+                hubFailoverCount++;
+                // WHY reset backoff: the next candidate is a DIFFERENT hub (quite
+                // possibly alive); keeping the dead hub's 30 s backoff delayed failover.
+                attempt.set(0);
+                Log.i(TAG, "[socket:hub-failover] reason=" + reason
+                        + " from=" + failedIndex + " to=" + hubCandidateIndex
+                        + " count=" + hubFailoverCount + " (public rotate)");
+                return;
+            }
             hubCandidateIndex = Math.max(0, failedIndex);
             Log.i(TAG, "[socket:hub-failover] reason=" + reason
                     + " sticky-public index=" + hubCandidateIndex
@@ -1576,6 +1601,10 @@ public final class CwspWsClient {
         }
         hubCandidateIndex = next;
         hubFailoverCount++;
+        if (next != failedIndex) {
+            // Different hub — dial it promptly instead of inheriting the dead one's backoff.
+            attempt.set(0);
+        }
         Log.i(TAG, "[socket:hub-failover] reason=" + reason
                 + " from=" + failedIndex
                 + " to=" + hubCandidateIndex

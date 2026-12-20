@@ -908,7 +908,11 @@ export function createClipboardHub(options: ClipboardHubOptions): ClipboardHubRu
         const failedUrl = candidates[Math.max(0, Math.min(failedIndex, candidates.length - 1))] || "";
         // WHY: public/WAN hub flap must not rotate onto unreachable RFC1918 (.200) forever.
         const preferPublic = !isPrivateHubUrl(failedUrl);
-        hubCandidateIndex = nextHubCandidateIndex(candidates, failedIndex, { preferPublic });
+        const nextIndex = nextHubCandidateIndex(candidates, failedIndex, { preferPublic });
+        // WHY reset backoff on a real switch: the next candidate is a different hub
+        // (possibly alive); keeping the dead hub's backoff delayed failover by 20 s.
+        if (nextIndex !== failedIndex) reconnectAttempt = 0;
+        hubCandidateIndex = nextIndex;
         hubFailoverCount += 1;
         console.info(
             JSON.stringify({

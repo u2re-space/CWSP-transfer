@@ -1,6 +1,6 @@
 {
     "name": "cwsp-reborn",
-    "version": "0.0.264",
+    "version": "0.0.267",
     "private": true,
     "type": "module",
     "scripts": {

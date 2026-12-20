@@ -198,13 +198,22 @@ test("orderHubCandidatesPreferPublic puts WAN before RFC1918", () => {
     assert.ok(out[1].includes("192.168.0.200"));
 });
 
-test("nextHubCandidateIndex sticks on public when preferPublic", () => {
+test("nextHubCandidateIndex rotates to the next public hub when one public hub fails", () => {
     const c = hubFailoverCandidates([
         "https://45.147.121.152:8434",
         "https://192.168.0.200:8434",
     ]);
+    // Single public hub + private LAN: stay on public (never rotate onto LAN).
     assert.equal(nextHubCandidateIndex(c, 0, { preferPublic: true }), 0);
     assert.equal(nextHubCandidateIndex(c, 1, { preferPublic: false }), 0);
+    // Two public hubs: a dead one must fail over to the live public one.
+    const two = hubFailoverCandidates([
+        "https://5.42.97.204:8434",
+        "https://45.147.121.152:8434",
+        "https://192.168.0.200:8434",
+    ]);
+    assert.equal(nextHubCandidateIndex(two, 0, { preferPublic: true }), 1);
+    assert.equal(nextHubCandidateIndex(two, 1, { preferPublic: true }), 0);
 });
 
 test("isPrivateLanHost covers fleet LAN", () => {

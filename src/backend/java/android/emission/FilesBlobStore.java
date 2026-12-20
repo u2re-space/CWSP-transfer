@@ -619,6 +619,15 @@ public final class FilesBlobStore {
      */
     public static java.util.List<String> resolveMirrorBases(Context context, String preferredBase) {
         java.util.LinkedHashSet<String> raw = new java.util.LinkedHashSet<>();
+        // WHY fleet WAN first: endpoint lists can contain a dead relay ahead of the
+        // live gateway (e.g. `...;https://5.42.97.204:8434;https://45.147.121.152:8434`).
+        // collapseMirrorPutTargets preserves WAN order, so whatever is added first is
+        // tried first. Put the canonical WAN gateway ahead of every other public
+        // candidate; stale relays stay only as last-resort failover.
+        String wan = resolveWanGatewayHttpsBase(context);
+        if (wan != null && !wan.isEmpty() && isGatewayBlobBase(wan)) {
+            raw.add(wan.replaceAll("/+$", ""));
+        }
         // Multi-hub relay prefs (`;` / `,`) → collect each origin, then collapse.
         for (String part : splitEndpointList(preferredBase)) {
             String e = normalizeHttpsBase(part);
@@ -632,14 +641,10 @@ public final class FilesBlobStore {
                 raw.add(e.replaceAll("/+$", ""));
             }
         }
-        String wan = resolveWanGatewayHttpsBase(context);
-        if (wan != null && !wan.isEmpty() && isGatewayBlobBase(wan)) {
-            raw.add(wan.replaceAll("/+$", ""));
-        }
         String lan = "https://" + LAN_GATEWAY_HOST + ":8434";
         if (isGatewayBlobBase(lan)) raw.add(lan);
 
-        // Collapse to primary (+ at most one LAN/WAN failover alias), not N uploads.
+        // Collapse to LAN-first (when reachable) + ordered WAN failover, not N uploads.
         return collapseMirrorPutTargets(context, new java.util.ArrayList<>(raw));
     }
 
@@ -652,8 +657,8 @@ public final class FilesBlobStore {
             Context context,
             java.util.List<String> bases
     ) {
-        String wan = null;
         String lan = null;
+        java.util.ArrayList<String> wans = new java.util.ArrayList<>(2);
         String other = null;
         if (bases != null) {
             for (String b : bases) {
@@ -665,30 +670,25 @@ public final class FilesBlobStore {
                 if (isLanGatewayHost(h)) {
                     if (lan == null) lan = e;
                 } else if (!isPrivateLanHost(h)) {
-                    if (wan == null) wan = e;
+                    if (!wans.contains(e)) wans.add(e);
                 } else if (other == null) {
                     other = e;
                 }
             }
         }
-        java.util.ArrayList<String> out = new java.util.ArrayList<>(2);
-        // Prefer LAN PUT when the desk/gateway is on the same Wi‑Fi.
-        // WHY: WAN-first forced hairpin through the public IP — first upload
-        // stage looked extremely slow even though the store is the same.
-        // Offer URLs still rewrite to WAN for LTE Accept (preferWanGatewayBlobUrl).
+        // WHY multiple WAN targets: the endpoint list can hold several public relays
+        // (VDS + main gateway). Keeping only the first pinned the mirror to a dead
+        // relay; the live one must remain as failover.
+        java.util.ArrayList<String> out = new java.util.ArrayList<>(3);
         boolean lanFirst = lan != null && isLanGatewayLikelyReachable(context);
-        if (lanFirst) {
-            out.add(lan);
-            if (wan != null) out.add(wan);
-        } else if (wan != null) {
-            out.add(wan);
-            if (lan != null) out.add(lan);
-        } else if (lan != null) {
-            out.add(lan);
-        } else if (other != null) {
-            out.add(other);
-        }
-        return out;
+        if (lanFirst) out.add(lan);
+        out.addAll(wans);
+        if (lan != null && !lanFirst) out.add(lan);
+        if (out.isEmpty() && other != null) out.add(other);
+        // Deduplicate while preserving LAN-first / WAN-order intent.
+        java.util.ArrayList<String> unique = new java.util.ArrayList<>(out.size());
+        for (String e : out) if (!unique.contains(e)) unique.add(e);
+        return unique;
     }
 
     /**
@@ -821,6 +821,15 @@ public final class FilesBlobStore {
             if (isPrivateLanHost(host)) {
                 return resolveWanGatewayHttpsBase(context);
             }
+            // WHY: a multi-hub list starts with the FIRST public host; when that hub
+            // is down (relay outage) the mirror target must not stay pinned to it.
+            // Prefer the fleet WAN gateway when it is configured, else the first
+            // reachable public candidate.
+            java.util.List<String> publicBases = resolveMirrorBases(context, e);
+            for (String base : publicBases) {
+                String h = hostOf(base);
+                if (!h.isEmpty() && !isPrivateLanHost(h)) return base;
+            }
             return e;
         } catch (Exception ex) {
             Log.w(TAG, "resolveGatewayBlobBase failed", ex);
@@ -836,12 +845,19 @@ public final class FilesBlobStore {
     public static String resolveWanGatewayHost(Context context) {
         try {
             if (context != null) {
-                String endpoint = Configure.readEndpoint(context);
-                String e = normalizeHttpsBase(endpoint);
-                String host = hostOf(e);
-                if (!host.isEmpty() && !isLanGatewayHost(host) && !isPrivateLanHost(host)) {
-                    return host;
+                // WHY: endpoint may hold a multi-hub list (VDS first, public gateway
+                // second). Taking the first public host pinned the WAN base to a
+                // dead relay; prefer the fleet WAN gateway, then the first public.
+                java.util.List<String> parts = splitEndpointList(Configure.readEndpoint(context));
+                String fallback = null;
+                for (String part : parts) {
+                    String e = normalizeHttpsBase(part);
+                    String host = hostOf(e);
+                    if (host.isEmpty() || isLanGatewayHost(host) || isPrivateLanHost(host)) continue;
+                    if (WAN_GATEWAY_HOST_FALLBACK.equalsIgnoreCase(host)) return host;
+                    if (fallback == null) fallback = host;
                 }
+                if (fallback != null) return fallback;
             }
         } catch (Exception ignored) { /* */ }
         return WAN_GATEWAY_HOST_FALLBACK;

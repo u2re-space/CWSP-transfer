@@ -344,9 +344,12 @@ const normalizeProbeHttpsOriginOne = (raw: string): string => {
 export const migrateLegacyCwspPublicPort = (raw: string): string => {
     const t = trim(raw);
     if (!t) return t;
+    // WHY force https on :8434: plain `http://<public>:8434` hits the TLS port and
+    // fails the handshake (it became a dead hub candidate in saved settings).
     const rewritten = t
         .replace(/(?<![0-9]):8443(?![0-9])/g, ":8434")
-        .replace(/(?<![0-9]):8343(?![0-9])/g, ":8434");
+        .replace(/(?<![0-9]):8343(?![0-9])/g, ":8434")
+        .replace(/http:\/\/([^;,\s]+:8434)/gi, "https://$1");
     const parts = splitConnectHostList(rewritten);
     if (parts.length <= 1) {
         // Drop corrupt single tokens (`https://https::8434`) instead of keeping them.

@@ -800,11 +800,13 @@ export function nextHubCandidateIndex(
     const n = candidates?.length || 0;
     if (!n) return -1;
     const failed = Math.max(0, Math.min(failedIndex, n - 1));
-    if (opts?.preferPublic && !isPrivateHubUrl(candidates[failed])) {
-        return failed;
-    }
+    // WHY: "prefer public" used to stick on the failed public hub forever, so a
+    // dead public relay (one VDS offline) stalled every WAN client even though the
+    // next public hub was alive. Rotate to the next public candidate; only stay put
+    // when there is no other public candidate.
     for (let i = 1; i <= n; i++) {
         const idx = (failed + i) % n;
+        if (idx === failed) continue;
         if (!opts?.preferPublic || !isPrivateHubUrl(candidates[idx])) {
             return idx;
         }

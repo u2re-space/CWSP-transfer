@@ -2046,7 +2046,18 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
     const scpDir = useWindowsPaths ? toWindowsSlashPath(dir) : normalizeSlashPath(dir);
     const sshTarget = `${user}@${host}`;
 
-    if (hasCommand("rsync")) {
+    // WHY probe the remote side: rsync over ssh also needs rsync on the remote
+    // machine; a Windows desk that lost rsync must fall back to scp, not fail after
+    // 3 retries.
+    const remoteHasRsync = hasCommand("rsync")
+        && !dryRun
+        && spawnSync("ssh", ["-o", "BatchMode=yes", sshTarget, "rsync --version >/dev/null 2>&1 || exit 1"], {
+            stdio: "ignore"
+        }).status === 0;
+    if (hasCommand("rsync") && !remoteHasRsync) {
+        console.warn("[deploy] remote has no rsync — falling back to scp");
+    }
+    if (remoteHasRsync) {
         const remote = `${user}@${host}:${rsyncDir}`;
         const args = ["-az", "--delete"];
         const probe = spawnSync("rsync", ["--help"], { encoding: "utf8" });

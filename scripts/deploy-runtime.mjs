@@ -717,7 +717,19 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
 
     ensureRemoteDir({ user, host, dir, windowsRemote: useWindowsPaths, dryRun });
 
-    if (hasCmd("rsync")) {
+    // WHY probe the REMOTE side too: rsync over ssh needs rsync on the remote
+    // machine as well; checking only the local binary made a Windows desk that lost
+    // rsync fail after 3 attempts instead of falling back to scp.
+    const remoteHasRsync = hasCmd("rsync")
+        && !dryRun
+        && spawnSync("ssh", ["-o", "BatchMode=yes", sshTarget, "rsync --version >/dev/null 2>&1 || exit 1"], {
+            stdio: "ignore"
+        }).status === 0;
+    if (hasCmd("rsync") && !remoteHasRsync) {
+        console.warn("[deploy] remote has no rsync — falling back to scp (preserved paths are not protected on scp)");
+    }
+
+    if (remoteHasRsync) {
         const remote = `${user}@${host}:${rsyncDir}`;
         // --mkpath: create destination dirs (rsync ≥ 3.2.3); harmless if unsupported? older rsync errors — probe.
         const baseArgs = useWindowsPaths
@@ -829,13 +841,51 @@ function remoteSync({ user, host, dir, stageRoot, dryRun, windowsRemote = false 
         throw new Error(`rsync failed after 3 attempts (status ${lastStatus})`);
     }
 
+    if (useWindowsPaths) {
+        const winDir = toWindowsSlashPath(dir);
+        // WHY tar over ssh: Windows 10+ ships bsdtar, so a desk that lost rsync still
+        // gets a real sync. Exclude operator state (.config/.data/.tmp/config) so a
+        // deploy never wipes tokens, pairing or history.
+        const excludes = [
+            "portable.config.json",
+            "backend/node/portable.config.json",
+            ".config",
+            "backend/node/.config",
+            ".data",
+            "backend/node/.data",
+            ".tmp",
+            "backend/node/.tmp",
+            "neutralinojs.log"
+        ];
+        const tarArgs = ["-czf", "-", "-C", stageRoot, ...excludes.flatMap((e) => ["--exclude", e]), "."];
+        console.log(`[deploy] tar | ssh extract → ${sshTarget}:${dir}`);
+        if (dryRun) return;
+        const tar = spawnSync("tar", tarArgs, {
+            stdio: ["ignore", "pipe", "inherit"],
+            maxBuffer: 1024 * 1024 * 1024
+        });
+        if (tar.status === 0 && tar.stdout && tar.stdout.length > 0) {
+            const extract = spawnSync(
+                "ssh",
+                [sshTarget, `tar -xzf - -C "${winDir.replace(/"/g, '\\"')}"`],
+                { input: tar.stdout, stdio: ["pipe", "inherit", "inherit"], maxBuffer: 1024 * 1024 * 1024 }
+            );
+            if (extract.status === 0) return;
+            console.warn("[deploy] remote tar extract failed — falling back to scp -r");
+        } else {
+            console.warn("[deploy] local tar failed — falling back to scp -r");
+        }
+    }
+    // Last resort: scp the tree (no --delete, so operator state is never removed;
+    // a staged file can overwrite a same-named file, which is acceptable for a
+    // fallback when neither rsync nor tar is available on the desk).
     const remote = `${user}@${host}:${scpDir}`;
     console.log(`[deploy] scp -r ${stageRoot}/. ${remote}/`);
     if (dryRun) return;
     const r = spawnSync("scp", ["-r", `${stageRoot}/.`, remote], {
         stdio: "inherit"
     });
-    if (r.status !== 0) throw new Error("scp failed");
+    if (r.status !== 0) throw new Error("scp failed (no rsync on host and archive transport failed)");
 }
 
 function main() {

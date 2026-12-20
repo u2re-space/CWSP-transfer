@@ -15,6 +15,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
     expandFilesBlobFetchUrls,
+    isGatewayFilesBase,
+    resolveConfiguredWanGatewayHttpsBase,
+    resolveGatewayHttpBase,
     FILES_BLOB_HEDGE_MS_LAN,
     FILES_BLOB_HEDGE_MS_WAN,
     httpGetFilesBlobBytes,
@@ -342,4 +345,22 @@ test("gateway without the resumable route gets one plain full PUT", async () => 
         await new Promise<void>((resolve) => server.close(() => resolve()));
         await rm(root, { recursive: true, force: true });
     }
+});
+
+test("WAN gateway selection skips a dead public relay ahead of the fleet gateway", () => {
+    // Settings often hold `;`-joined multi-hub lists; VDS (5.42.97.204) was first.
+    const base = resolveConfiguredWanGatewayHttpsBase([
+        "https://192.168.0.200:8434/;https://5.42.97.204:8434/;https://45.147.121.152:8434/",
+    ]);
+    assert.equal(base, "https://45.147.121.152:8434");
+    assert.equal(isGatewayFilesBase("https://45.147.121.152:8434"), true);
+    assert.equal(isGatewayFilesBase("https://192.168.0.200:8434"), true);
+    // A failover public relay stays usable as a coordinator blob store.
+    assert.equal(isGatewayFilesBase("https://5.42.97.204:8434"), true);
+    assert.equal(isGatewayFilesBase("https://192.168.0.196:8434"), false);
+    // Gateway HTTP base prefers LAN over WAN when both are listed.
+    assert.equal(
+        resolveGatewayHttpBase(["https://45.147.121.152:8434;https://192.168.0.200:8434"]),
+        "https://192.168.0.200:8434",
+    );
 });
