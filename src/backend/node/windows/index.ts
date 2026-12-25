@@ -79,6 +79,7 @@ import {
 } from "../shared/neutralino/path-capability-mesh.ts";
 import { resolveFilesRoot } from "../shared/neutralino/files-roots.ts";
 import { buildFilesPromptControlState } from "../shared/neutralino/files-prompt-control.ts";
+import { buildWindowsOpenInvocation } from "../shared/neutralino/files-open.ts";
 import { startWebnativeBackend } from "../shared/webnative/index.ts";
 import { createWindowsProtocolServer } from "./windowsHandlers.ts";
 import { splitMultiValueList } from "@fest-lib/cwsp-shared/v2/index.ts";
@@ -195,26 +196,47 @@ function resolveConfigPath(hostRoot: string): string {
 /**
  * Open a landed file (or reveal it in Explorer / file manager).
  * WHY: files-ready toast parity with Cap "Open File" / "Open in Folder".
- * Windows: `cmd start` for open; `explorer /select,` for reveal.
+ * Windows: `explorer.exe "…"` (ShellExecute — no cmd metacharacter issues);
+ * reveal uses the verbatim `/select,"…"` form from files-open.ts.
  */
 function openLandedPath(targetPath: string, reveal: boolean): void {
-    const abs = path.resolve(String(targetPath || "").trim());
-    if (!abs || !fs.existsSync(abs)) {
-        throw new Error(`CWSP_FILES_OPEN_MISSING:${abs || "?"}`);
+    const raw = String(targetPath || "").trim();
+    // WHY: path.resolve("") is cwd — an empty target silently opened the cwd
+    // (Documents when the backend was started there) instead of failing.
+    if (!raw) {
+        throw new Error("CWSP_FILES_OPEN_NO_PATH");
+    }
+    const abs = path.resolve(raw);
+    if (!fs.existsSync(abs)) {
+        throw new Error(`CWSP_FILES_OPEN_MISSING:${abs}`);
     }
     const st = fs.statSync(abs);
     if (process.platform === "win32") {
-        if (reveal && st.isFile()) {
-            // WHY: /select opens the parent folder with the file highlighted.
-            // explorer.exe often exits non-zero even on success — ignore status.
-            execFile("explorer.exe", [`/select,${abs}`], () => undefined);
-            return;
-        }
-        if (st.isDirectory()) {
-            execFile("explorer.exe", [abs], () => undefined);
-            return;
-        }
-        execFile("cmd.exe", ["/c", "start", "", abs], { windowsHide: true }, () => undefined);
+        const inv = buildWindowsOpenInvocation(abs, reveal && st.isFile());
+        // WHY: explorer.exe often exits non-zero even on success — ignore status,
+        // but log the exact invocation so a wrong folder is diagnosable.
+        execFile(
+            inv.command,
+            inv.args,
+            { windowsVerbatimArguments: inv.windowsVerbatimArguments },
+            (error) => {
+                if (!error) return;
+                console.warn(JSON.stringify({
+                    channel: "cwsp-files-open",
+                    event: "win-open-failed",
+                    target: abs,
+                    reveal,
+                    error: error.message
+                }));
+            }
+        );
+        console.log(JSON.stringify({
+            channel: "cwsp-files-open",
+            event: "win-open",
+            target: abs,
+            reveal: reveal && st.isFile(),
+            argv: [inv.command, ...inv.args]
+        }));
         return;
     }
     // Linux Neutralino parity (best-effort).
@@ -1274,38 +1296,39 @@ export async function main(): Promise<void> {
             const fp = filesHubRef?.getFilesPromptState?.() ?? null;
             if (fp && fp.kind === "ready") {
                 if (action === "open-file" || action === "open-folder") {
+                    const paths = Array.isArray(fp.paths) ? fp.paths.filter(Boolean) : [];
+                    const primary = paths[0] || "";
+                    const landing = String(fp.landingDir || "").trim();
                     try {
-                        const paths = Array.isArray(fp.paths) ? fp.paths.filter(Boolean) : [];
-                        const primary = paths[0] || "";
-                        const landing = String(fp.landingDir || "").trim();
+                        // WHY: "Open in Folder" opens the folder the files actually
+                        // landed in (the configured Dest/<transferId>), not the
+                        // `/select,` switch — Explorer fell back to Documents when the
+                        // switch arrived quoted (paths with spaces).
+                        const landingExists = Boolean(landing && fs.existsSync(landing));
+                        const folderTarget = landingExists
+                            ? landing
+                            : primary
+                              ? path.dirname(primary)
+                              : landing;
                         const target =
-                            action === "open-folder"
-                                ? primary || landing
-                                : primary || landing;
+                            action === "open-folder" ? folderTarget : primary || landing;
                         if (!target) {
                             throw new Error("CWSP_FILES_OPEN_NO_PATH");
                         }
-                        // WHY: reveal selects the file when we have one; else open dir.
-                        const reveal =
-                            action === "open-folder" &&
-                            Boolean(primary && fs.existsSync(primary));
-                        openLandedPath(
-                            action === "open-folder" && !primary && landing
-                                ? landing
-                                : target,
-                            reveal
-                        );
+                        openLandedPath(target, false);
                         console.log(JSON.stringify({
                             channel: "cwsp-files-hub",
                             event: action === "open-file" ? "ready-open-file" : "ready-open-folder",
                             localId,
                             transferId: fp.transferId,
                             target,
-                            reveal
+                            landingDir: landing || null
                         }));
                         // Keep toast open — user may still Copy / Dismiss.
                         return { applied: true, text: "", hasImage: false };
                     } catch (error) {
+                        // WHY: throw instead of `{applied:false}` — the control route
+                        // answers 500 with the reason and the prompt shows it.
                         console.warn(JSON.stringify({
                             channel: "cwsp-files-hub",
                             event: "ready-open-failed",
@@ -1314,7 +1337,7 @@ export async function main(): Promise<void> {
                             action,
                             error: error instanceof Error ? error.message : String(error)
                         }));
-                        return { applied: false, text: "", hasImage: false };
+                        throw error instanceof Error ? error : new Error(String(error));
                     }
                 }
                 if (action === "accept" || action === "take") {
