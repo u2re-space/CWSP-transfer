@@ -96,7 +96,7 @@ const TARGETS = {
         entry: "src/frontend/web/webnative/web/entry.ts",
         html: "src/frontend/web/webnative/web/index.html",
         outDir: "build/webnative",
-        VITE_ENABLED_VIEWS: "minimal,network,settings",
+        VITE_ENABLED_VIEWS: "minimal,network,settings,history",
         platformWebRoot: "src/frontend/web/webnative/web",
         viewDefines: {
             __RS_VIEW_VIEWER__: "false",
@@ -104,7 +104,7 @@ const TARGETS = {
             __RS_VIEW_WORKCENTER__: "false",
             __RS_VIEW_EXPLORER__: "false",
             __RS_VIEW_SETTINGS__: "true",
-            __RS_VIEW_HISTORY__: "false",
+            __RS_VIEW_HISTORY__: "true",
             __RS_VIEW_HOME__: "false",
             __RS_VIEW_PRINT__: "false",
             __RS_VIEW_AIRPAD__: "false",

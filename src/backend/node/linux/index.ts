@@ -203,6 +203,8 @@ function resolveFilesDestinations(settings: Record<string, unknown>, localId: st
 export async function main(): Promise<void> {
     const shell = String(process.env.CWSP_DESKTOP_SHELL ?? "neutralino").toLowerCase();
     const useWebnative = shell === "webnative";
+    /** PWA served by the Node control host owns its in-page prompt overlay/PiP. */
+    const servesPwa = Boolean(String(process.env.CWSP_WEB_ROOT || "").trim());
     const packageRoot = resolvePackageRoot();
     const configPath = resolveConfigPath(packageRoot);
     const controlPort = Number(process.env.CWSP_CONTROL_PORT || DEFAULT_CONTROL_PORT) || DEFAULT_CONTROL_PORT;
@@ -630,15 +632,18 @@ export async function main(): Promise<void> {
     }
     // WHY: the prompt lives in its OWN Neutralino process (borderless / transparent /
     // always-on-top / skipTaskbar) so it survives minimizing the main window.
-    const promptHost = createClipboardPromptHost({
-        packageRoot,
-        getAuth: () => ({ port: runtime.auth.port, key: runtime.auth.key })
-    });
-    promptHost.ensureRunning();
+    // PWA mode has no Neutralino window: the browser overlay/PiP must own the prompt.
+    const promptHost = servesPwa
+        ? null
+        : createClipboardPromptHost({
+              packageRoot,
+              getAuth: () => ({ port: runtime.auth.port, key: runtime.auth.key })
+          });
+    promptHost?.ensureRunning();
 
     const shutdown = () => {
         try {
-            promptHost.stop();
+            promptHost?.stop();
         } catch {
             /* ignore */
         }
@@ -681,7 +686,7 @@ export async function main(): Promise<void> {
                     /* bus must never break the hub */
                 }
                 try {
-                    promptHost.ensureRunning();
+                    promptHost?.ensureRunning();
                 } catch {
                     /* window host must not break hub */
                 }
@@ -773,7 +778,7 @@ export async function main(): Promise<void> {
             // WHY: the main window only falls back to its in-page overlay when the
             // standalone prompt window is NOT running, so the two UIs never show the
             // same prompt twice.
-            return state ? { ...state, hostRunning: promptHost.running } : null;
+            return state ? { ...state, hostRunning: promptHost?.running === true } : null;
         };
         // WHY: `take` Accepts inbound ask and returns full text for CRX Paste bypass.
         hubPromptAction = async (action) => {
@@ -879,7 +884,7 @@ export async function main(): Promise<void> {
             },
             onFilesPromptUpdate: (state: FilesPromptState | null) => {
                 try {
-                    promptHost.ensureRunning();
+                    promptHost?.ensureRunning();
                 } catch {
                     /* window host must not break files hub */
                 }

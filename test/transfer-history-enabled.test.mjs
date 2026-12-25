@@ -13,16 +13,19 @@ import test from "node:test";
 const root = path.resolve(import.meta.dirname, "..");
 const read = (relativePath) => fs.readFileSync(path.join(root, relativePath), "utf8");
 
-test("vite Cap+Neu enable History view define and ENABLED_VIEWS", () => {
+test("vite Cap+Neu+WebNative enable History view define and ENABLED_VIEWS", () => {
     const vite = read("vite.config.ts");
     assert.match(vite, /VITE_ENABLED_VIEWS:\s*"minimal,network,settings,history"/);
     assert.match(vite, /__RS_VIEW_HISTORY__:\s*"true"/);
-    // Capacitor + Neutralino targets both list history.
+    // Capacitor + WebNative + Neutralino targets all list history.
     const capBlock = vite.slice(vite.indexOf("capacitor:"), vite.indexOf("webnative:"));
+    const webBlock = vite.slice(vite.indexOf("webnative:"), vite.indexOf("neutralino:"));
     const neuBlock = vite.slice(vite.indexOf("neutralino:"), vite.indexOf("gateway:"));
     assert.match(capBlock, /history/);
+    assert.match(webBlock, /history/);
     assert.match(neuBlock, /history/);
     assert.match(capBlock, /__RS_VIEW_HISTORY__:\s*"true"/);
+    assert.match(webBlock, /__RS_VIEW_HISTORY__:\s*"true"/);
     assert.match(neuBlock, /__RS_VIEW_HISTORY__:\s*"true"/);
 });
 
@@ -34,6 +37,12 @@ test("Capacitor entry enables history and starts Cap transfer-history runtime", 
 
 test("Neutralino web entry enables history and starts Neu transfer-history runtime", () => {
     const entry = read("src/frontend/web/neutralino/web/entry.ts");
+    assert.match(entry, /enabledViews\s*=\s*\[[^\]]*["']history["']/);
+    assert.match(entry, /startNeutralinoTransferHistory/);
+});
+
+test("WebNative/PWA web entry enables history and starts transfer-history runtime", () => {
+    const entry = read("src/frontend/web/webnative/web/entry.ts");
     assert.match(entry, /enabledViews\s*=\s*\[[^\]]*["']history["']/);
     assert.match(entry, /startNeutralinoTransferHistory/);
 });

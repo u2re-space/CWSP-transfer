@@ -325,6 +325,8 @@ function resolveFilesDestinations(settings: Record<string, unknown>, localId: st
 export async function main(): Promise<void> {
     const shell = String(process.env.CWSP_DESKTOP_SHELL ?? "neutralino").toLowerCase();
     const useWebnative = shell === "webnative";
+    /** PWA served by the Node control host owns its in-page prompt overlay/PiP. */
+    const servesPwa = Boolean(String(process.env.CWSP_WEB_ROOT || "").trim());
     const packageRoot = resolvePackageRoot();
     const configPath = resolveConfigPath(packageRoot);
     const controlPort = Number(process.env.CWSP_CONTROL_PORT || DEFAULT_CONTROL_PORT) || DEFAULT_CONTROL_PORT;
@@ -793,21 +795,24 @@ export async function main(): Promise<void> {
     // WHY: the prompt lives in its OWN Neutralino process (borderless / transparent /
     // always-on-top / skipTaskbar) so it survives minimizing the main window — neither
     // the in-page overlay nor a Document PiP window does.
-    const promptHost = createClipboardPromptHost({
-        packageRoot,
-        getAuth: () => ({ port: runtime.auth.port, key: runtime.auth.key }),
-        onExit: () => {
-            console.warn(
-                JSON.stringify({
-                    channel: "cwsp-clipboard-prompt-host",
-                    event: "window-exit-notice",
-                    localId
-                })
-            );
-        }
-    });
+    // PWA mode has no Neutralino window: the browser overlay/PiP must own the prompt.
+    const promptHost = servesPwa
+        ? null
+        : createClipboardPromptHost({
+              packageRoot,
+              getAuth: () => ({ port: runtime.auth.port, key: runtime.auth.key }),
+              onExit: () => {
+                  console.warn(
+                      JSON.stringify({
+                          channel: "cwsp-clipboard-prompt-host",
+                          event: "window-exit-notice",
+                          localId
+                      })
+                  );
+              }
+          });
     // Spawn once and keep it alive — the window hides itself when there is no prompt.
-    promptHost.ensureRunning();
+    promptHost?.ensureRunning();
 
     // WHY: tray Quit / app.exit must not leave detached Node control hosts.
     // Default = exit when Neutralino.exe (CWSP_NL_PID) is gone (parity with Linux).
@@ -927,7 +932,7 @@ export async function main(): Promise<void> {
             /* ignore */
         }
         try {
-            promptHost.stop();
+            promptHost?.stop();
         } catch {
             /* ignore */
         }
@@ -1013,7 +1018,7 @@ export async function main(): Promise<void> {
                   }
                   if (!state) return;
                   try {
-                      promptHost.ensureRunning();
+                      promptHost?.ensureRunning();
                   } catch {
                       /* window host must not break hub */
                   }
@@ -1289,7 +1294,7 @@ export async function main(): Promise<void> {
             // WHY: the main window only falls back to its in-page overlay when the
             // standalone prompt window is NOT running, so the two UIs never show the
             // same prompt twice. The prompt window itself ignores this field.
-            return state ? { ...state, hostRunning: promptHost.running } : null;
+            return state ? { ...state, hostRunning: promptHost?.running === true } : null;
         };
         hubShareRetained = (input) => clipboardHub.shareRetained(input);
         hubPromptAction = async (action) => {
@@ -1838,7 +1843,7 @@ export async function main(): Promise<void> {
             },
             onFilesPromptUpdate: (state: FilesPromptState | null) => {
                 try {
-                    promptHost.ensureRunning();
+                    promptHost?.ensureRunning();
                 } catch {
                     /* window host must not break files hub */
                 }
