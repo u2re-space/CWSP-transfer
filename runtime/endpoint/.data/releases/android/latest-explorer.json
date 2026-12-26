@@ -2,12 +2,12 @@
   "ok": true,
   "sku": "explorer",
   "packageId": "space.u2re.explorer",
-  "versionCode": 87,
-  "versionName": "0.0.87",
+  "versionCode": 88,
+  "versionName": "0.0.88",
   "apk": "cwsp-explorer.apk",
   "apkUrl": "/releases/android/cwsp-explorer.apk",
-  "sha256": "cae631e24b527c0037f19fe6dccfe9bd52558e5699e37056b387a13a2652528b",
+  "sha256": "2e5e4df0b241a9dcd04e2322df57fc8a1d4f53b99c3c0711f8b657bcdd73d24f",
   "signatureSha256": "288eb7c36447f0b4e15797ecd0a2a85ef800efaadaf07db13ee8a38f782fbad3",
-  "size": 13747154,
-  "builtAt": "2026-12-25T13:50:04.314Z"
+  "size": 13747434,
+  "builtAt": "2026-12-25T15:56:40.188Z"
 }
