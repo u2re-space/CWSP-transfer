@@ -1,0 +1,15 @@
+{
+  "ok": true,
+  "version": "1.0.4",
+  "extensionId": "anlboikdinilojhddofaglfcpkpndidk",
+  "crx": "cwsp.crx",
+  "crxUrl": "https://45.147.121.152:8434/releases/chrome/cwsp.crx",
+  "zip": "cwsp-crx.zip",
+  "zipUrl": "https://45.147.121.152:8434/releases/chrome/cwsp-crx.zip",
+  "updateUrl": "https://45.147.121.152:8434/releases/chrome/updates.xml",
+  "sha256": "32c8d87eabe38f026fec1cdc8fc22e7b2b3b61676ce2fea12298be146c7db046",
+  "size": 9586292,
+  "zipSha256": "1881ce7c8717fb18809dd0e2366e7296d16c6e3541abc338831a8e8b4ef7ed1d",
+  "zipSize": 9585699,
+  "builtAt": "2026-12-27T14:28:03.799Z"
+}
