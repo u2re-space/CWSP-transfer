@@ -1,9 +1,10 @@
 {
     "name": "CWSP Transfer",
     "short_name": "Transfer",
-    "description": "CWSP Transfer (cwsp.u2re.space / transfer.u2re.space)",
-    "start_url": "./",
-    "scope": "./",
+    "id": "../",
+    "description": "CWSP Transfer (u2eo.ru/apps/transfer/)",
+    "start_url": "../",
+    "scope": "../",
     "display": "standalone",
     "display_override": ["window-controls-overlay", "standalone"],
     "background_color": "#000000",
@@ -28,5 +29,57 @@
             "type": "image/png",
             "purpose": "maskable"
         }
-    ]
+    ],
+    "related_applications": [
+        {
+            "platform": "webapp",
+            "id": "https://u2eo.ru/apps/transfer/",
+            "url": "https://u2eo.ru/apps/transfer/pwa/manifest.json"
+        },
+        {
+            "platform": "webapp",
+            "id": "https://u2eo.ru/apps/",
+            "url": "https://u2eo.ru/apps/pwa/manifest.json"
+        },
+        {
+            "platform": "webapp",
+            "id": "https://u2eo.ru/apps/document/",
+            "url": "https://u2eo.ru/apps/document/pwa/manifest.json"
+        },
+        {
+            "platform": "webapp",
+            "id": "https://u2eo.ru/apps/explorer/",
+            "url": "https://u2eo.ru/apps/explorer/pwa/manifest.json"
+        },
+        {
+            "platform": "webapp",
+            "id": "https://u2eo.ru/apps/process/",
+            "url": "https://u2eo.ru/apps/process/pwa/manifest.json"
+        },
+        {
+            "platform": "play",
+            "id": "space.u2re.cw"
+        },
+        {
+            "platform": "play",
+            "id": "space.u2re.cwsp"
+        },
+        {
+            "platform": "play",
+            "id": "space.u2re.document"
+        },
+        {
+            "platform": "play",
+            "id": "space.u2re.explorer"
+        },
+        {
+            "platform": "play",
+            "id": "space.u2re.process"
+        },
+        {
+            "platform": "play",
+            "id": "space.u2re.calendar"
+        }
+    ],
+    "prefer_related_applications": false
 }

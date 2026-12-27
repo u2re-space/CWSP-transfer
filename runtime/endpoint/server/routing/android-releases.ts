@@ -23,6 +23,16 @@ export const resolveAndroidReleasesDir = (): string => {
     return path.resolve(DATA_DIR, "releases", "android");
 };
 
+/** Resolve Chrome CRX releases root: env override or `<DATA_DIR>/releases/chrome`. */
+export const resolveChromeReleasesDir = (): string => {
+    const fromEnv = pickEnvStringLegacy("CWS_CHROME_RELEASES_DIR");
+    if (fromEnv) return path.resolve(fromEnv);
+    return path.resolve(DATA_DIR, "releases", "chrome");
+};
+
+/** Only public CRX artifacts are servable; never expose private keys in the same folder. */
+const PUBLIC_CHROME_RELEASES = new Set(["cwsp-crx.crx", "updates.xml", "latest-crx.json"]);
+
 const normalizeToken = (value: unknown): string => {
     const raw = String(value ?? "").trim();
     if (!raw) return "";
@@ -128,6 +138,14 @@ const contentTypeFor = (fileName: string): string => {
     return "application/octet-stream";
 };
 
+const chromeContentTypeFor = (fileName: string): string => {
+    const lower = fileName.toLowerCase();
+    if (lower.endsWith(".crx")) return "application/x-chrome-extension";
+    if (lower.endsWith(".xml")) return "application/xml; charset=utf-8";
+    if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+    return "application/octet-stream";
+};
+
 const sendUnauthorized = (reply: any) => {
     reply.header("Content-Type", "application/json; charset=utf-8");
     return reply.code(401).send({ ok: false, error: "Unauthorized" });
@@ -185,5 +203,42 @@ export function registerAndroidReleaseRoutes(app: any): void {
     app.log?.info?.(
         { root, routes: ["/releases/android/latest.json", "/releases/android/*"] },
         "[android-releases] routes registered"
+    );
+
+    registerChromeReleaseRoutes(app);
+}
+
+/**
+ * Register GET /releases/chrome/* for hosted Chrome CRX + update manifest.
+ * WHY: Chrome installs a .crx from a normal link only with an extension content type
+ * (or allowed type without nosniff); auto-update reads updates.xml without cookies.
+ */
+export function registerChromeReleaseRoutes(app: any): void {
+    const root = resolveChromeReleasesDir();
+
+    app.get("/releases/chrome/*", async (request: any, reply: any) => {
+        const wildcard = String((request.params as any)?.["*"] || "").replace(/^\/+/, "");
+        if (!wildcard || wildcard.includes("\0") || wildcard.includes("..")) {
+            return sendNotFound(reply, "Invalid path");
+        }
+        const base = path.basename(wildcard);
+        if (!PUBLIC_CHROME_RELEASES.has(base.toLowerCase())) {
+            return sendNotFound(reply, "Chrome release not found");
+        }
+        const filePath = safeJoin(root, base);
+        if (!filePath.startsWith(root) || !existsSync(filePath) || !statSync(filePath).isFile()) {
+            return sendNotFound(reply, "Chrome release not found");
+        }
+        const st = statSync(filePath);
+        reply.header("Content-Type", chromeContentTypeFor(base));
+        reply.header("Content-Length", String(st.size));
+        reply.header("Cache-Control", "no-store");
+        // INVARIANT: do not add X-Content-Type-Options: nosniff on .crx links.
+        return reply.send(createReadStream(filePath));
+    });
+
+    app.log?.info?.(
+        { root, routes: ["/releases/chrome/*"] },
+        "[chrome-releases] routes registered"
     );
 }
