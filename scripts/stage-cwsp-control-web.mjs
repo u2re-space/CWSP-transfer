@@ -24,20 +24,24 @@ if (!fs.existsSync(path.join(src, "index.html"))) {
 fs.mkdirSync(path.dirname(dest), { recursive: true });
 
 // Preserve README; replace static assets with Vite build (keep dest as real dir for Fastify).
+const sameDir = fs.existsSync(dest) && fs.realpathSync(dest) === fs.realpathSync(src);
 const keep = new Set(["README.md"]);
-if (fs.existsSync(dest)) {
-    for (const name of fs.readdirSync(dest)) {
-        if (keep.has(name)) continue;
-        fs.rmSync(path.join(dest, name), { recursive: true, force: true });
+// INVARIANT: runtime/fastify/apps/cwsp-control may be a symlink to src — never wipe src through it.
+if (!sameDir) {
+    if (fs.existsSync(dest)) {
+        for (const name of fs.readdirSync(dest)) {
+            if (keep.has(name)) continue;
+            fs.rmSync(path.join(dest, name), { recursive: true, force: true });
+        }
+    } else {
+        fs.mkdirSync(dest, { recursive: true });
     }
-} else {
-    fs.mkdirSync(dest, { recursive: true });
-}
 
-for (const name of fs.readdirSync(src)) {
-    const from = path.join(src, name);
-    const to = path.join(dest, name);
-    fs.cpSync(from, to, { recursive: true });
+    for (const name of fs.readdirSync(src)) {
+        const from = path.join(src, name);
+        const to = path.join(dest, name);
+        fs.cpSync(from, to, { recursive: true });
+    }
 }
 
 {
