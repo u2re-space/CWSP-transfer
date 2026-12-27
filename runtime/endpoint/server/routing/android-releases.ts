@@ -96,7 +96,9 @@ const PUBLIC_ANDROID_RELEASES = new Set([
     "latest-document.json",
     "cwsp-document.apk",
     "latest-process.json",
-    "cwsp-process.apk"
+    "cwsp-process.apk",
+    "latest-calendar.json",
+    "cwsp-calendar.apk"
 ]);
 
 const isPublicLauncherArtifact = (fileName: string): boolean =>
