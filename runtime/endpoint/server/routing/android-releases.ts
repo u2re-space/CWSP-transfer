@@ -31,7 +31,13 @@ export const resolveChromeReleasesDir = (): string => {
 };
 
 /** Only public CRX artifacts are servable; never expose private keys in the same folder. */
-const PUBLIC_CHROME_RELEASES = new Set(["cwsp-crx.crx", "updates.xml", "latest-crx.json"]);
+const PUBLIC_CHROME_RELEASES = new Set([
+    "cwsp.crx",
+    "cwsp-crx.crx",
+    "cwsp-crx.zip",
+    "updates.xml",
+    "latest-crx.json"
+]);
 
 const normalizeToken = (value: unknown): string => {
     const raw = String(value ?? "").trim();
@@ -141,6 +147,7 @@ const contentTypeFor = (fileName: string): string => {
 const chromeContentTypeFor = (fileName: string): string => {
     const lower = fileName.toLowerCase();
     if (lower.endsWith(".crx")) return "application/x-chrome-extension";
+    if (lower.endsWith(".zip")) return "application/zip";
     if (lower.endsWith(".xml")) return "application/xml; charset=utf-8";
     if (lower.endsWith(".json")) return "application/json; charset=utf-8";
     return "application/octet-stream";
@@ -233,6 +240,9 @@ export function registerChromeReleaseRoutes(app: any): void {
         reply.header("Content-Type", chromeContentTypeFor(base));
         reply.header("Content-Length", String(st.size));
         reply.header("Cache-Control", "no-store");
+        if (base.toLowerCase().endsWith(".zip")) {
+            reply.header("Content-Disposition", `attachment; filename="${base}"`);
+        }
         // INVARIANT: do not add X-Content-Type-Options: nosniff on .crx links.
         return reply.send(createReadStream(filePath));
     });
