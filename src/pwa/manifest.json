@@ -30,6 +30,12 @@
             "purpose": "maskable"
         }
     ],
+    "protocol_handlers": [
+        {
+            "protocol": "web+cwsptrans",
+            "url": "../?protocol=%s"
+        }
+    ],
     "related_applications": [
         {
             "platform": "webapp",

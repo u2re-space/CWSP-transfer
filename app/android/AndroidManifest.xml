@@ -105,6 +105,14 @@
                 <action android:name="space.u2re.cwsp.CONFIGURE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <!-- Open in app: friendly CWSP Transfer scheme + legacy package scheme. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="space.u2re.cwsp" />
+                <data android:scheme="cwsp-trans" />
+            </intent-filter>
         </activity>
 
         <!-- WHY: share must not open Capacitor WebView — transient overlay only.
