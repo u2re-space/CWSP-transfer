@@ -105,6 +105,17 @@
                 <action android:name="space.u2re.cwsp.CONFIGURE" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="u2eo.ru" android:pathPrefix="/apps/transfer" />
+                <data android:scheme="https" android:host="www.u2eo.ru" android:pathPrefix="/apps/transfer" />
+                <data android:scheme="https" android:host="u2eo.ru" android:pathPrefix="/apps/network" />
+                <data android:scheme="https" android:host="www.u2eo.ru" android:pathPrefix="/apps/network" />
+                <data android:scheme="https" android:host="u2eo.ru" android:pathPrefix="/apps/cwsp" />
+                <data android:scheme="https" android:host="www.u2eo.ru" android:pathPrefix="/apps/cwsp" />
+            </intent-filter>
             <!-- Open in app: friendly CWSP Transfer scheme + legacy package scheme. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -112,6 +123,7 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="space.u2re.cwsp" />
                 <data android:scheme="cwsp-trans" />
+                <data android:scheme="web+cwsptrans" />
             </intent-filter>
         </activity>
 

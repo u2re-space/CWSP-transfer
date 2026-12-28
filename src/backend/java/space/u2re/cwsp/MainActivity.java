@@ -7,9 +7,11 @@
 
 package space.u2re.cwsp;
 
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
@@ -42,6 +44,17 @@ import core.Service;
 public class MainActivity extends BridgeActivity {
     private static final String TAG = "CwspMain";
     public static final String ACTION_CONFIGURE = "space.u2re.cwsp.CONFIGURE";
+    private static final String APP_LINK_PREFS = "cwsp_app_link";
+    private static final String APP_LINK_PENDING_KEY = "pending_url";
+    private static final String[] CWSP_APP_LINK_HOSTS = new String[] {
+            "u2eo.ru",
+            "www.u2eo.ru",
+            "u2re.space",
+            "www.u2re.space",
+            "cwsp.u2re.space",
+            "www.cwsp.u2re.space",
+            "transfer.u2re.space"
+    };
 
     private final Service bridgeService = new Service();
 
@@ -66,6 +79,7 @@ public class MainActivity extends BridgeActivity {
         hideNativeTitleBar();
         applyTransparentSystemBars();
         handleConfigureIntent(getIntent());
+        captureAppLinkIntent(getIntent());
         ensureBridgeDaemonOnLaunch();
         ControlApiServer.syncFromSettings(getApplicationContext());
     }
@@ -215,7 +229,70 @@ public class MainActivity extends BridgeActivity {
         super.onNewIntent(intent);
         setIntent(intent);
         handleConfigureIntent(intent);
+        captureAppLinkIntent(intent);
         tryHandleFilesIngressIntent(intent);
+    }
+
+    private void captureAppLinkIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        Uri data = intent.getData();
+        if (data == null) return;
+        String scheme = data.getScheme() != null
+                ? data.getScheme().toLowerCase(java.util.Locale.US)
+                : "";
+        boolean http = "http".equals(scheme) || "https".equals(scheme);
+        boolean knownHost = false;
+        if (http) {
+            String host = data.getHost();
+            if (host != null) {
+                String h = host.toLowerCase(java.util.Locale.US);
+                for (String known : CWSP_APP_LINK_HOSTS) {
+                    if (known.equals(h)) {
+                        knownHost = true;
+                        break;
+                    }
+                }
+            }
+        }
+        boolean cwspScheme = scheme.startsWith("space.u2re.")
+                || scheme.startsWith("cwsp")
+                || scheme.startsWith("web+cwsp");
+        if (!knownHost && !cwspScheme) return;
+        String url = data.toString();
+        if (url == null || url.trim().isEmpty()) return;
+        try {
+            getApplicationContext()
+                    .getSharedPreferences(APP_LINK_PREFS, MODE_PRIVATE)
+                    .edit()
+                    .putString(APP_LINK_PENDING_KEY, url.trim())
+                    .apply();
+            CwsBridgePlugin.notifyAppLinkPending();
+        } catch (Exception e) {
+            Log.w(TAG, "capture app link failed", e);
+        }
+        try {
+            intent.setData(null);
+            intent.setAction(Intent.ACTION_MAIN);
+        } catch (Exception ignored) {
+            /* transient link consumed */
+        }
+    }
+
+    /** Consume a pending App Link / custom-scheme URL for the Capacitor WebView. */
+    public static String consumePendingAppLink(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            SharedPreferences prefs = ctx.getApplicationContext()
+                    .getSharedPreferences(APP_LINK_PREFS, Context.MODE_PRIVATE);
+            String url = prefs.getString(APP_LINK_PENDING_KEY, "");
+            if (url != null && !url.isEmpty()) {
+                prefs.edit().remove(APP_LINK_PENDING_KEY).apply();
+                return url;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "consume app link failed", e);
+        }
+        return "";
     }
 
     private void tryHandleFilesIngressIntent(Intent intent) {

@@ -224,6 +224,19 @@ public class CwsBridgePlugin extends Plugin {
         }
     }
 
+    /** Wake the WebView to consume a pending App Link / custom-scheme URL. */
+    public static void notifyAppLinkPending() {
+        CwsBridgePlugin plugin = instance;
+        if (plugin == null || plugin.getBridge() == null) return;
+        try {
+            JSONObject data = new JSONObject();
+            data.put("pending", true);
+            plugin.getBridge().triggerWindowJSEvent("cws:appLink", data.toString());
+        } catch (Exception e) {
+            Log.w(TAG, "notifyAppLinkPending failed", e);
+        }
+    }
+
     /** Best-effort WebView handoff when MainActivity is alive; ShareActivity does not need this. */
     public static void emitClipboardAsset(Map<String, Object> asset) {
         CwsBridgePlugin plugin = instance;
@@ -741,6 +754,17 @@ public class CwsBridgePlugin extends Plugin {
             case "app:info":
             case "app:version":
                 return AppUpdateHelper.info(getContext());
+            case "app:pending-link": {
+                String url = MainActivity.consumePendingAppLink(getContext());
+                JSObject r = baseResult(true, "app:pending-link");
+                JSObject echo = new JSObject();
+                if (url != null && !url.isEmpty()) {
+                    echo.put("url", url);
+                    r.put("url", url);
+                }
+                r.put("echo", echo);
+                return r;
+            }
             case "app:update:check":
                 return AppUpdateHelper.check(getContext(), payload);
             case "app:update:install":
