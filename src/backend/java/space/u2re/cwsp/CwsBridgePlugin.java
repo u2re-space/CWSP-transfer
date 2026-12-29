@@ -69,6 +69,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -595,6 +596,12 @@ public class CwsBridgePlugin extends Plugin {
         }
         JSObject payload = call.getObject("payload", new JSObject());
         try {
+            // WHY: WebView EyeDropper result is never forwarded through BridgeActivity —
+            // run the system picker in this plugin so the promise settles and repeats work.
+            if ("eyedropper:pick".equals(channel)) {
+                startEyeDropperPick(call);
+                return;
+            }
             // WHY: SAF tree pick is async — keep PluginCall open until ActivityCallback.
             if ("files:storage:pick-landing".equals(channel)) {
                 if (payload != null) {
@@ -656,6 +663,42 @@ public class CwsBridgePlugin extends Plugin {
             fail.put("echo", echo);
             call.resolve(fail);
         }
+    }
+
+    private void startEyeDropperPick(PluginCall call) {
+        Intent intent = new Intent("android.intent.action.OPEN_EYE_DROPPER");
+        try {
+            startActivityForResult(call, intent, "onEyeDropperPick");
+        } catch (Exception e) {
+            JSObject r = baseResult(false, "eyedropper:pick");
+            JSObject echo = new JSObject();
+            echo.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
+            r.put("echo", echo);
+            call.resolve(r);
+        }
+    }
+
+    /** Capacitor 8 Activity Result callback for {@code eyedropper:pick}. */
+    @ActivityCallback
+    private void onEyeDropperPick(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        JSObject r = baseResult(false, "eyedropper:pick");
+        JSObject echo = new JSObject();
+        Intent data = result != null ? result.getData() : null;
+        int code = result != null ? result.getResultCode() : android.app.Activity.RESULT_CANCELED;
+        boolean picked =
+                code == android.app.Activity.RESULT_OK
+                        && data != null
+                        && data.hasExtra("android.intent.extra.COLOR");
+        if (picked) {
+            int color = data.getIntExtra("android.intent.extra.COLOR", 0);
+            r.put("ok", true);
+            echo.put("color", String.format(Locale.US, "#%06X", color & 0xFFFFFF));
+        } else {
+            echo.put("cancelled", true);
+        }
+        r.put("echo", echo);
+        call.resolve(r);
     }
 
     @PermissionCallback
