@@ -1,12 +1,12 @@
 {
   "ok": true,
   "packageId": "space.u2re.cw",
-  "versionCode": 381,
-  "versionName": "0.0.381",
+  "versionCode": 383,
+  "versionName": "0.0.383",
   "apk": "cwsp-launcher.apk",
   "apkUrl": "/releases/android/cwsp-launcher.apk",
-  "sha256": "eaa430c8634773e45f3b8f72f39fb27ef66945350bce20d1dc536dedcd9f48c6",
+  "sha256": "ab32f5f49b863ae1bd94f2e669ba691172095fbb71afa8e8ee33b7e29017abde",
   "signatureSha256": "288eb7c36447f0b4e15797ecd0a2a85ef800efaadaf07db13ee8a38f782fbad3",
   "size": 18149098,
-  "builtAt": "2026-12-29T15:26:35.553Z"
+  "builtAt": "2026-12-29T15:43:55.724Z"
 }
