@@ -2,12 +2,12 @@
   "ok": true,
   "sku": "process",
   "packageId": "space.u2re.process",
-  "versionCode": 87,
-  "versionName": "0.0.87",
+  "versionCode": 90,
+  "versionName": "0.0.90",
   "apk": "cwsp-process.apk",
   "apkUrl": "/releases/android/cwsp-process.apk",
-  "sha256": "a29972406c409e12bf53098543de42686d9d0afcf2edd700aa9e29435405a20f",
+  "sha256": "22e6e1ba8aca72ce16937e7feeb836ec67d22979a388ed4de1da5f7922611b18",
   "signatureSha256": "288eb7c36447f0b4e15797ecd0a2a85ef800efaadaf07db13ee8a38f782fbad3",
-  "size": 14069548,
-  "builtAt": "2026-12-29T09:22:19.438Z"
+  "size": 14070856,
+  "builtAt": "2026-12-29T10:10:47.614Z"
 }
