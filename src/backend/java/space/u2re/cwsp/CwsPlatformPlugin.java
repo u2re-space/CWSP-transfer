@@ -42,6 +42,10 @@ import core.Service;
                 @Permission(
                         alias = "contacts",
                         strings = { Manifest.permission.READ_CONTACTS }
+                ),
+                @Permission(
+                        alias = "localNetwork",
+                        strings = { "android.permission.ACCESS_LOCAL_NETWORK" }
                 )
         }
 )
@@ -55,6 +59,10 @@ public class CwsPlatformPlugin extends Plugin {
         List<String> aliases = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= 33) {
             aliases.add("notifications");
+        }
+        // Android 17 (API 37+) local network protection: prompt for PNA/LNA access.
+        if (Build.VERSION.SDK_INT >= 37) {
+            aliases.add("localNetwork");
         }
         if (aliases.isEmpty()) {
             JSObject out = new JSObject();

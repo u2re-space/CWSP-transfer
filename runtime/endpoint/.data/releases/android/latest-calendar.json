@@ -2,12 +2,12 @@
   "ok": true,
   "sku": "calendar",
   "packageId": "space.u2re.calendar",
-  "versionCode": 6,
-  "versionName": "0.0.6",
+  "versionCode": 7,
+  "versionName": "0.0.7",
   "apk": "cwsp-calendar.apk",
   "apkUrl": "/releases/android/cwsp-calendar.apk",
-  "sha256": "4a9d2fafa8675ee170cb23d5b7d6702b42cb39c6794d76bfa2952b6c19550464",
+  "sha256": "9f0833b275b27d5fa462c8311a67aabebac279eaa0ea111c55ad076cc5ee8a35",
   "signatureSha256": "288eb7c36447f0b4e15797ecd0a2a85ef800efaadaf07db13ee8a38f782fbad3",
-  "size": 14204468,
-  "builtAt": "2026-12-28T08:16:56.640Z"
+  "size": 14249639,
+  "builtAt": "2026-12-29T09:24:21.064Z"
 }
