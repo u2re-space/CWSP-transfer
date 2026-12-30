@@ -712,7 +712,7 @@ export const openConnectionSourceDialog = (options?: {
           </label>
         </div>
         <label>CWSP endpoint URL
-          <input name="endpointUrl" type="url" value="${current.endpointUrl}" spellcheck="false" />
+          <input name="endpointUrl" type="url" inputmode="url" value="${current.endpointUrl}" spellcheck="false" autocomplete="url" />
         </label>
         <div class="cwsp-src-auth" data-auth ${endpointNeedsLogin(current.endpointUrl) ? "" : "hidden"}>
           <label>User ID
@@ -737,6 +737,7 @@ export const openConnectionSourceDialog = (options?: {
     const bridgeBox = backdrop.querySelector("[data-bridge]") as HTMLElement;
     const modeSelect = form.elements.namedItem("mode") as HTMLSelectElement;
     const endpointInput = form.elements.namedItem("endpointUrl") as HTMLInputElement;
+    endpointInput.inputMode = "url";
 
     const readForm = (): ConnectionSource => {
         const raw: ConnectionSource = {
