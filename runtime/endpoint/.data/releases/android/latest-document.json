@@ -2,12 +2,12 @@
   "ok": true,
   "sku": "document",
   "packageId": "space.u2re.document",
-  "versionCode": 247,
-  "versionName": "0.0.247",
+  "versionCode": 258,
+  "versionName": "0.0.258",
   "apk": "cwsp-document.apk",
   "apkUrl": "/releases/android/cwsp-document.apk",
-  "sha256": "753911fe2d0e5156efb8f70cecc256ed2c3dc162bc54381297624e0b71d0660a",
+  "sha256": "76c4cfb5be2519aae0022211a52434c31e8953b460159b6bdc8788c0071d4098",
   "signatureSha256": "288eb7c36447f0b4e15797ecd0a2a85ef800efaadaf07db13ee8a38f782fbad3",
-  "size": 14061053,
-  "builtAt": "2026-12-30T12:36:37.908Z"
+  "size": 14845331,
+  "builtAt": "2026-12-30T16:38:36.804Z"
 }
